@@ -1,0 +1,22 @@
+[package]
+name = "asciify"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Turn photos into fine, full-resolution ASCII renders"
+
+[dependencies]
+eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff", "rayon"] }
+ab_glyph = "0.2"
+epaint_default_fonts = "0.35"
+rayon = "1.10"
+rfd = "0.18"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
