@@ -8,7 +8,7 @@ use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
 use image::{imageops, DynamicImage, ImageBuffer, ImageEncoder, Rgb, RgbImage};
 use std::borrow::Cow;
 use rayon::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Each character cell is sampled on a 2 x 3 grid so glyphs can follow the
@@ -89,11 +89,15 @@ fn luma(c: [f32; 3]) -> f32 {
 
 // -------------------------------------------------------------- typeface --
 
+pub const BUILTIN_FONT: &str = "Hack (built-in)";
+
 /// A font prepared for cell rendering.
 #[derive(Clone)]
 pub struct Typeface {
     pub name: String,
     pub id: u32,
+    /// Where the font was loaded from; `None` for the built-in one.
+    pub path: Option<PathBuf>,
     font: FontArc,
     /// Advance width as a fraction of the font's pixel scale.
     advance: f32,
@@ -105,16 +109,16 @@ impl Typeface {
     pub fn builtin() -> Self {
         let font = FontArc::try_from_slice(epaint_default_fonts::HACK_REGULAR)
             .expect("built-in font is valid");
-        Self::from_font("Hack (built-in)".to_owned(), 0, font)
+        Self::from_font(BUILTIN_FONT.to_owned(), 0, None, font)
     }
 
     pub fn from_file(path: &Path, name: String, id: u32) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("Could not read font: {e}"))?;
         let font = FontArc::try_from_vec(bytes).map_err(|_| "Not a usable font file".to_owned())?;
-        Ok(Self::from_font(name, id, font))
+        Ok(Self::from_font(name, id, Some(path.to_path_buf()), font))
     }
 
-    fn from_font(name: String, id: u32, font: FontArc) -> Self {
+    fn from_font(name: String, id: u32, path: Option<PathBuf>, font: FontArc) -> Self {
         let scaled = font.as_scaled(PxScale::from(1.0));
         let mut advance = scaled.h_advance(font.glyph_id('M'));
         if !(0.2..=1.5).contains(&advance) {
@@ -123,7 +127,7 @@ impl Typeface {
         // Slightly tighter than the font's natural line height: denser, more
         // image-like rows without clipping ascenders or descenders.
         let aspect = (0.9 / advance).clamp(1.5, 2.3);
-        Self { name, id, font, advance, aspect }
+        Self { name, id, path, font, advance, aspect }
     }
 
     pub fn cell_h(&self, cw: usize) -> usize {
@@ -180,6 +184,77 @@ impl Typeface {
                 }
             });
         }
+    }
+}
+
+/// The fonts a render can use: the built-in one, the monospace fonts found on
+/// this computer, and any font files loaded since.
+pub struct Faces {
+    list: Vec<Typeface>,
+    next_id: u32,
+}
+
+impl Faces {
+    pub fn discover() -> Self {
+        let mut faces = Self { list: vec![Typeface::builtin()], next_id: 1 };
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            for (file, name) in [
+                ("consola.ttf", "Consolas"),
+                ("consolab.ttf", "Consolas Bold"),
+                ("CascadiaMono.ttf", "Cascadia Mono"),
+                ("cour.ttf", "Courier New"),
+                ("courbd.ttf", "Courier New Bold"),
+                ("lucon.ttf", "Lucida Console"),
+            ] {
+                let path = Path::new(&windir).join("Fonts").join(file);
+                // A font that is not installed is simply not offered.
+                let _ = faces.add(&path, name.to_owned());
+            }
+        }
+        faces
+    }
+
+    pub fn list(&self) -> &[Typeface] {
+        &self.list
+    }
+
+    fn add(&mut self, path: &Path, name: String) -> Result<usize, String> {
+        let face = Typeface::from_file(path, name, self.next_id)?;
+        self.next_id += 1;
+        self.list.push(face);
+        Ok(self.list.len() - 1)
+    }
+
+    /// Load a font file, named after the file. Returns its index in the list;
+    /// a file that is already loaded is not loaded twice.
+    pub fn add_file(&mut self, path: &Path) -> Result<usize, String> {
+        if let Some(i) = self.list.iter().position(|f| f.path.as_deref() == Some(path)) {
+            return Ok(i);
+        }
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Custom font".to_owned());
+        self.add(path, name)
+    }
+
+    /// Index of a font already in the list: the one from `file` if there is
+    /// one, otherwise any font called `name`.
+    pub fn index_of(&self, name: &str, file: Option<&Path>) -> Option<usize> {
+        let exact = self.list.iter().position(|f| f.name == name && f.path.as_deref() == file);
+        exact.or_else(|| self.list.iter().position(|f| f.name == name))
+    }
+
+    /// Index of the font called `name`, loading `file` if it is not in the
+    /// list yet. Falls back to the built-in font, with a message saying so.
+    pub fn resolve(&mut self, name: &str, file: Option<&Path>) -> (usize, Option<String>) {
+        if let Some(i) = self.index_of(name, file) {
+            return (i, None);
+        }
+        if let Some(i) = file.and_then(|path| self.add_file(path).ok()) {
+            return (i, None);
+        }
+        (0, Some(format!("Font “{name}” is not available here; using the built-in font")))
     }
 }
 

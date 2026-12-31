@@ -1,14 +1,17 @@
 //! The desktop UI: controls on the left, live zoomable preview on the right.
 
+use crate::batch::{self, Output, Recipe, Report};
 use crate::engine::{
-    self, Atlas, Filter, Geometry, GlyphSet, Grid, ImageFormat, Params, Source, Style, Typeface,
+    self, Atlas, Faces, Filter, Geometry, GlyphSet, Grid, ImageFormat, Params, Source, Style, Typeface,
 };
+use crate::preset::{self, same_name, Look, Preset, CHARSETS, CUSTOM_SET};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Key,
     Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -24,6 +27,7 @@ const MUTED: Color32 = Color32::from_rgb(128, 134, 145);
 const ACCENT: Color32 = Color32::from_rgb(200, 245, 90);
 const ACCENT_DIM: Color32 = Color32::from_rgb(62, 78, 26);
 const ON_ACCENT: Color32 = Color32::from_rgb(14, 18, 6);
+const DANGER: Color32 = Color32::from_rgb(255, 120, 110);
 
 fn apply_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -105,56 +109,6 @@ pub fn icon() -> egui::IconData {
 
 // ------------------------------------------------------------- settings --
 
-const CUSTOM_SET: usize = 7;
-
-/// Character sets. With shape matching the order does not matter.
-const CHARSETS: [(&str, &str); 8] = [
-    ("Detailed · all 95 ASCII characters", ""),
-    (
-        "Classic ramp",
-        " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$",
-    ),
-    ("Minimal", " .:-=+*#%@"),
-    ("Letters", " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-    ("Digits", " 0123456789"),
-    ("Binary", " 01"),
-    ("Blocks", " ░▒▓█▀▄▌▐"),
-    ("Custom…", ""),
-];
-
-#[derive(Clone, PartialEq)]
-struct Settings {
-    cols: u32,
-    export_scale: u32,
-    charset: usize,
-    custom_chars: String,
-    face: usize,
-    params: Params,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            cols: 400,
-            export_scale: 1,
-            charset: 0,
-            custom_chars: " .:oO0@#".to_owned(),
-            face: 0,
-            params: Params { style: Style::Photo, ..Params::default() },
-        }
-    }
-}
-
-impl Settings {
-    fn charset_text(&self) -> String {
-        match self.charset {
-            0 => (' '..='~').collect(),
-            CUSTOM_SET => self.custom_chars.clone(),
-            i => CHARSETS[i].1.to_owned(),
-        }
-    }
-}
-
 /// Everything that determines a render; a change means "recompute".
 #[derive(Clone, PartialEq)]
 struct Spec {
@@ -183,6 +137,9 @@ enum Msg {
     Loaded(Result<(Source, ColorImage), String>),
     Grid { generation: u64, grid: Arc<Grid> },
     Exported(Result<PathBuf, String>),
+    /// A batch is about to render photo number `done` (counting from 0).
+    BatchProgress { done: usize, name: String },
+    BatchDone(Result<Report, String>),
 }
 
 fn spawn_grid_worker(jobs: Receiver<GridJob>, out: Sender<Msg>, ctx: egui::Context) {
@@ -254,6 +211,38 @@ enum Export {
     Jpeg,
     TextFile,
     Clipboard,
+    Batch,
+}
+
+enum PresetAction {
+    Apply(usize),
+    AskDelete(usize),
+    Delete(usize),
+    KeepIt,
+    Save(String),
+}
+
+enum BatchAction {
+    ChoosePhotos,
+    ChooseFolder,
+    Start,
+}
+
+/// The batch export window and the batch it may be running.
+struct BatchState {
+    open: bool,
+    files: Vec<PathBuf>,
+    out_dir: Option<PathBuf>,
+    output: Output,
+    running: Option<Running>,
+    report: Option<Result<Report, String>>,
+}
+
+struct Running {
+    done: usize,
+    total: usize,
+    current: String,
+    cancel: Arc<AtomicBool>,
 }
 
 enum Status {
@@ -263,9 +252,19 @@ enum Status {
 }
 
 pub struct App {
-    faces: Vec<Typeface>,
-    next_face_id: u32,
-    settings: Settings,
+    faces: Faces,
+    /// The look being edited: what the preview shows and what gets exported.
+    settings: Look,
+
+    presets: Vec<Preset>,
+    preset_dir: Option<PathBuf>,
+    /// Name being typed for a new preset.
+    preset_name: String,
+    /// The preset applied or saved last, so later changes can update it.
+    active_preset: Option<String>,
+    /// The preset whose deletion is waiting for a second click.
+    confirm_delete: Option<String>,
+    batch: BatchState,
 
     source: Option<Arc<Source>>,
     source_id: u64,
@@ -292,42 +291,39 @@ pub struct App {
     grid_jobs: Sender<GridJob>,
     io_jobs: Sender<IoJob>,
     inbox: Receiver<Msg>,
+    /// For workers started later (a batch) to report back on.
+    outbox: Sender<Msg>,
     loading: bool,
     exporting: bool,
     status: Status,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
         apply_theme(&cc.egui_ctx);
         let (msg_tx, inbox) = channel();
         let (grid_jobs, grid_rx) = channel();
         let (io_jobs, io_rx) = channel();
         spawn_grid_worker(grid_rx, msg_tx.clone(), cc.egui_ctx.clone());
-        spawn_io_worker(io_rx, msg_tx, cc.egui_ctx.clone());
+        spawn_io_worker(io_rx, msg_tx.clone(), cc.egui_ctx.clone());
 
-        let mut faces = vec![Typeface::builtin()];
-        let mut next_face_id = 1;
-        for (file, name) in [
-            ("consola.ttf", "Consolas"),
-            ("consolab.ttf", "Consolas Bold"),
-            ("CascadiaMono.ttf", "Cascadia Mono"),
-            ("cour.ttf", "Courier New"),
-            ("courbd.ttf", "Courier New Bold"),
-            ("lucon.ttf", "Lucida Console"),
-        ] {
-            let Some(windir) = std::env::var_os("WINDIR") else { break };
-            let path = Path::new(&windir).join("Fonts").join(file);
-            if let Ok(face) = Typeface::from_file(&path, name.to_owned(), next_face_id) {
-                faces.push(face);
-                next_face_id += 1;
-            }
-        }
-
+        let preset_dir = preset::default_dir();
         let mut app = Self {
-            faces,
-            next_face_id,
-            settings: Settings::default(),
+            faces: Faces::discover(),
+            settings: Look::default(),
+            presets: Vec::new(),
+            preset_dir,
+            preset_name: String::new(),
+            active_preset: None,
+            confirm_delete: None,
+            batch: BatchState {
+                open: false,
+                files: Vec::new(),
+                out_dir: None,
+                output: Output::Png,
+                running: None,
+                report: None,
+            },
             source: None,
             source_id: 0,
             source_dir: None,
@@ -349,14 +345,29 @@ impl App {
             grid_jobs,
             io_jobs,
             inbox,
+            outbox: msg_tx,
             loading: false,
             exporting: false,
             status: Status::Idle("Open a photo to begin".to_owned()),
         };
-        if let Some(path) = initial {
-            app.load(&cc.egui_ctx, path);
-        }
+        app.reload_presets();
+        app.open_paths(&cc.egui_ctx, &initial);
         app
+    }
+
+    /// Open what was dropped on the window or passed on the command line:
+    /// one photo is loaded, several photos or a folder are offered as a batch.
+    fn open_paths(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        match paths {
+            [] => {}
+            [photo] if !photo.is_dir() => self.load(ctx, photo.clone()),
+            many => {
+                if self.batch.running.is_none() {
+                    self.set_batch_photos(batch::collect_inputs(many));
+                }
+                self.batch.open = true;
+            }
+        }
     }
 
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -368,10 +379,8 @@ impl App {
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open a photo").add_filter(
-            "Images",
-            &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"],
-        );
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Open a photo").add_filter("Images", &batch::IMAGE_EXTENSIONS);
         if let Some(dir) = &self.source_dir {
             dialog = dialog.set_directory(dir);
         }
@@ -386,18 +395,129 @@ impl App {
             .add_filter("Fonts", &["ttf", "otf"])
             .pick_file();
         let Some(path) = picked else { return };
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Custom font".to_owned());
-        match Typeface::from_file(&path, name, self.next_face_id) {
-            Ok(face) => {
-                self.next_face_id += 1;
-                self.faces.push(face);
-                self.settings.face = self.faces.len() - 1;
+        match self.faces.add_file(&path) {
+            Ok(index) => self.use_face(index),
+            Err(e) => self.status = Status::Error(e),
+        }
+    }
+
+    fn face_index(&self) -> usize {
+        self.faces.index_of(&self.settings.font, self.settings.font_file.as_deref()).unwrap_or(0)
+    }
+
+    fn use_face(&mut self, index: usize) {
+        let face = &self.faces.list()[index];
+        self.settings.font = face.name.clone();
+        self.settings.font_file = face.path.clone();
+    }
+
+    // ----------------------------------------------------------- presets --
+
+    fn reload_presets(&mut self) {
+        self.presets = self.preset_dir.as_deref().map(|dir| preset::list(dir).0).unwrap_or_default();
+    }
+
+    fn apply_preset(&mut self, index: usize) {
+        let Some(preset) = self.presets.get(index).cloned() else { return };
+        let (face, warning) = self.faces.resolve(&preset.look.font, preset.look.font_file.as_deref());
+        self.settings = preset.look;
+        self.status = match warning {
+            Some(warning) => {
+                // The preset's font is not on this computer.
+                self.use_face(face);
+                Status::Error(warning)
+            }
+            None => Status::Idle(format!("Applied preset “{}”", preset.name)),
+        };
+        self.active_preset = Some(preset.name);
+        self.confirm_delete = None;
+    }
+
+    fn save_preset(&mut self, name: &str) {
+        let Some(dir) = self.preset_dir.clone() else {
+            self.status = Status::Error("Could not find a folder to keep presets in".to_owned());
+            return;
+        };
+        match preset::save(&dir, name, &self.settings) {
+            Ok(preset) => {
+                self.status = Status::Idle(format!("Saved preset “{}”", preset.name));
+                self.active_preset = Some(preset.name);
+                self.preset_name.clear();
+                self.reload_presets();
             }
             Err(e) => self.status = Status::Error(e),
         }
+    }
+
+    fn delete_preset(&mut self, index: usize) {
+        let Some(preset) = self.presets.get(index) else { return };
+        self.status = match preset::delete(preset) {
+            Ok(()) => Status::Idle(format!("Deleted preset “{}”", preset.name)),
+            Err(e) => Status::Error(e),
+        };
+        if self.active_preset.as_deref().is_some_and(|active| same_name(active, &preset.name)) {
+            self.active_preset = None;
+        }
+        self.confirm_delete = None;
+        self.reload_presets();
+    }
+
+    // ------------------------------------------------------------- batch --
+
+    fn choose_batch_photos(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Choose the photos to render")
+            .add_filter("Images", &batch::IMAGE_EXTENSIONS);
+        if let Some(dir) = &self.source_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(files) = dialog.pick_files() {
+            self.set_batch_photos(files);
+        }
+    }
+
+    fn set_batch_photos(&mut self, files: Vec<PathBuf>) {
+        let files: Vec<PathBuf> = files.into_iter().map(|f| std::path::absolute(&f).unwrap_or(f)).collect();
+        // Suggest a folder next to the photos. Nothing is created until the
+        // batch starts.
+        if self.batch.out_dir.is_none() {
+            self.batch.out_dir = files.first().and_then(|f| f.parent()).map(|dir| dir.join("ascii"));
+        }
+        self.batch.files = files;
+        self.batch.report = None;
+    }
+
+    fn choose_batch_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose where to save the renders");
+        if let Some(dir) = self.batch.out_dir.as_ref().or(self.source_dir.as_ref()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            self.batch.out_dir = Some(dir);
+        }
+    }
+
+    /// Render every chosen photo with the current look, on its own thread.
+    fn start_batch(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.batch.out_dir.clone() else { return };
+        let files = self.batch.files.clone();
+        if files.is_empty() || self.batch.running.is_some() {
+            return;
+        }
+        let (recipe, _) = Recipe::from_look(&self.settings, &mut self.faces);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch.report = None;
+        self.batch.running =
+            Some(Running { done: 0, total: files.len(), current: file_name(&files[0]), cancel: cancel.clone() });
+        let (out, ctx, kind) = (self.outbox.clone(), ctx.clone(), self.batch.output);
+        std::thread::spawn(move || {
+            let result = batch::run(&recipe, &files, &dir, kind, &cancel, |done, input| {
+                let _ = out.send(Msg::BatchProgress { done, name: file_name(input) });
+                ctx.request_repaint();
+            });
+            let _ = out.send(Msg::BatchDone(result));
+            ctx.request_repaint();
+        });
     }
 
     fn save_path(&self, ext: &str, label: &str) -> Option<PathBuf> {
@@ -481,6 +601,21 @@ impl App {
                         Err(e) => Status::Error(e),
                     };
                 }
+                Msg::BatchProgress { done, name } => {
+                    if let Some(run) = &mut self.batch.running {
+                        run.done = done;
+                        run.current = name;
+                    }
+                }
+                Msg::BatchDone(result) => {
+                    self.batch.running = None;
+                    self.status = match &result {
+                        Ok(report) if report.failed.is_empty() => Status::Idle(batch_summary(report)),
+                        Ok(report) => Status::Error(batch_summary(report)),
+                        Err(e) => Status::Error(e.clone()),
+                    };
+                    self.batch.report = Some(result);
+                }
             }
         }
     }
@@ -491,8 +626,7 @@ impl App {
             self.geo = None;
             return;
         };
-        self.settings.face = self.settings.face.min(self.faces.len() - 1);
-        let face = &self.faces[self.settings.face];
+        let face = &self.faces.list()[self.face_index()];
         let geo = engine::geometry(
             source.width,
             source.height,
@@ -565,25 +699,32 @@ impl App {
 
         let mut load_font = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.preset_controls(ui);
+
+            let face_index = self.face_index();
+            let faces = self.faces.list();
             let s = &mut self.settings;
 
             section(ui, "DETAIL");
             let finest = match &self.source {
-                Some(src) => engine::max_cols(src.width, src.height, self.faces[s.face].aspect),
+                Some(src) => engine::max_cols(src.width, src.height, faces[face_index].aspect),
                 None => engine::MAX_COLS,
             };
             let readout = match self.geo {
                 Some(g) => format!("{} × {} characters", g.cols, g.rows),
                 None => format!("{} characters wide", s.cols),
             };
-            slider_block(ui, "Fineness", &readout, ACCENT, |ui| {
-                ui.add(
-                    egui::Slider::new(&mut s.cols, engine::MIN_COLS.min(finest)..=finest)
-                        .logarithmic(true)
-                        .show_value(false),
-                )
-            })
-            .on_hover_text("More characters = finer render, closer to the photo");
+            // The slider shows what this photo can take, but the look keeps
+            // the fineness that was asked for, so a small photo does not
+            // lower it for the next, larger one.
+            let coarsest = engine::MIN_COLS.min(finest);
+            let mut cols = s.cols.clamp(coarsest, finest);
+            let fineness = slider_block(ui, "Fineness", &readout, ACCENT, |ui| {
+                ui.add(egui::Slider::new(&mut cols, coarsest..=finest).logarithmic(true).show_value(false))
+            });
+            if fineness.on_hover_text("More characters = finer render, closer to the photo").changed() {
+                s.cols = cols;
+            }
 
             section(ui, "STYLE");
             segmented(
@@ -680,10 +821,10 @@ impl App {
             let width = ui.available_width();
             egui::ComboBox::from_id_salt("charset")
                 .width(width)
-                .selected_text(CHARSETS[s.charset].0)
+                .selected_text(CHARSETS[s.charset].1)
                 .show_ui(ui, |ui| {
-                    for (i, (name, _)) in CHARSETS.iter().enumerate() {
-                        ui.selectable_value(&mut s.charset, i, *name);
+                    for (i, (_, label, _)) in CHARSETS.iter().enumerate() {
+                        ui.selectable_value(&mut s.charset, i, *label);
                     }
                 });
             if s.charset == CUSTOM_SET {
@@ -695,14 +836,19 @@ impl App {
                 );
             }
             ui.horizontal(|ui| {
+                let mut picked = face_index;
                 egui::ComboBox::from_id_salt("font")
                     .width(width - 74.0)
-                    .selected_text(self.faces[s.face].name.clone())
+                    .selected_text(faces[face_index].name.clone())
                     .show_ui(ui, |ui| {
-                        for (i, face) in self.faces.iter().enumerate() {
-                            ui.selectable_value(&mut s.face, i, face.name.clone());
+                        for (i, face) in faces.iter().enumerate() {
+                            ui.selectable_value(&mut picked, i, face.name.clone());
                         }
                     });
+                if picked != face_index {
+                    s.font = faces[picked].name.clone();
+                    s.font_file = faces[picked].path.clone();
+                }
                 load_font = ui.button("Load…").on_hover_text("Use any .ttf or .otf font").clicked();
             });
             slider(ui, "Stroke weight", &mut s.params.weight, 0.0..=1.0, 0.5);
@@ -748,6 +894,215 @@ impl App {
                     ));
                 }
             }
+            Some(Export::Batch) => self.batch.open = true,
+            None => {}
+        }
+    }
+
+    /// Saved looks: click one to apply it, or save the current look as one.
+    fn preset_controls(&mut self, ui: &mut egui::Ui) {
+        section(ui, "PRESETS");
+        let mut action = None;
+        if self.presets.is_empty() {
+            hint(ui, "Save the look you have now, then apply it to any other photo.");
+        }
+        let active = self.active_preset.as_deref();
+        let mut edited = None;
+        for (i, preset) in self.presets.iter().enumerate() {
+            if self.confirm_delete.as_deref() == Some(preset.name.as_str()) {
+                ui.horizontal(|ui| {
+                    ui.set_height(30.0);
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Keep").clicked() {
+                            action = Some(PresetAction::KeepIt);
+                        }
+                        if ui.button(RichText::new("Delete").color(DANGER)).clicked() {
+                            action = Some(PresetAction::Delete(i));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(format!("Delete “{}”?", preset.name)).truncate());
+                        });
+                    });
+                });
+                continue;
+            }
+            let current = preset.look == self.settings;
+            let changed = !current && active.is_some_and(|name| same_name(name, &preset.name));
+            if changed {
+                edited = Some(preset.name.clone());
+            }
+            let (apply, delete) = preset_row(ui, &preset.name, current, changed);
+            if delete {
+                action = Some(PresetAction::AskDelete(i));
+            } else if apply {
+                action = Some(PresetAction::Apply(i));
+            }
+        }
+        // Changes made after applying a preset can be folded back into it.
+        if let Some(name) = edited {
+            ui.horizontal(|ui| {
+                hint(ui, "Changed since it was applied");
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Update preset").clicked() {
+                        action = Some(PresetAction::Save(name));
+                    }
+                });
+            });
+        }
+
+        ui.horizontal(|ui| {
+            let button_width = 70.0;
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.preset_name)
+                    .hint_text("Name this look")
+                    .desired_width(ui.available_width() - button_width - ui.spacing().item_spacing.x),
+            );
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let typed = preset::clean_name(&self.preset_name);
+            let exists = typed.as_ref().is_ok_and(|name| self.presets.iter().any(|p| same_name(&p.name, name)));
+            let label = if exists { "Replace" } else { "Save" };
+            let button = ui
+                .add_enabled(typed.is_ok(), egui::Button::new(label).min_size(vec2(button_width, 0.0)))
+                .on_hover_text(match &self.preset_dir {
+                    Some(dir) => format!("Saves fineness, style, filter, characters and tone.\nKept in {}", dir.display()),
+                    None => "Saves fineness, style, filter, characters and tone.".to_owned(),
+                });
+            if button.clicked() || entered {
+                match typed {
+                    Ok(name) => action = Some(PresetAction::Save(name)),
+                    Err(e) if !self.preset_name.trim().is_empty() => self.status = Status::Error(e),
+                    Err(_) => {}
+                }
+            }
+        });
+
+        match action {
+            Some(PresetAction::Apply(i)) => self.apply_preset(i),
+            Some(PresetAction::AskDelete(i)) => self.confirm_delete = self.presets.get(i).map(|p| p.name.clone()),
+            Some(PresetAction::Delete(i)) => self.delete_preset(i),
+            Some(PresetAction::KeepIt) => self.confirm_delete = None,
+            Some(PresetAction::Save(name)) => self.save_preset(&name),
+            None => {}
+        }
+    }
+
+    /// The batch export window: one look, many photos.
+    fn batch_window(&mut self, ctx: &egui::Context) {
+        if !self.batch.open {
+            return;
+        }
+        let mut open = true;
+        let mut action = None;
+        // Name the preset in use: the one applied last if it still matches,
+        // otherwise any saved preset with exactly this look.
+        let matches = |p: &&Preset| p.look == self.settings;
+        let applied = self.active_preset.as_deref();
+        let preset = self
+            .presets
+            .iter()
+            .find(|p| applied.is_some_and(|name| same_name(name, &p.name)))
+            .filter(matches)
+            .or_else(|| self.presets.iter().find(matches))
+            .map(|p| p.name.as_str());
+        let batch = &mut self.batch;
+        egui::Window::new("Batch export")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(egui::Frame::window(&ctx.global_style()).fill(PANEL).inner_margin(Margin::same(16)))
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                hint(
+                    ui,
+                    &match preset {
+                        Some(name) => format!("Every photo is rendered with the preset “{name}”, so they all match."),
+                        None => "Every photo is rendered with the look set in the side panel, so they all match."
+                            .to_owned(),
+                    },
+                );
+                ui.add_space(8.0);
+
+                ui.add_enabled_ui(batch.running.is_none(), |ui| {
+                    let photos = match batch.files.as_slice() {
+                        [] => "none chosen".to_owned(),
+                        [one] => file_name(one),
+                        many => format!("{} photos", many.len()),
+                    };
+                    if pick_row(ui, "Photos", &photos, &photos) {
+                        action = Some(BatchAction::ChoosePhotos);
+                    }
+                    let (folder, full) = match &batch.out_dir {
+                        Some(dir) => (short_path(dir), dir.display().to_string()),
+                        None => ("choose a folder".to_owned(), "No folder chosen yet".to_owned()),
+                    };
+                    if pick_row(ui, "Save to", &folder, &full) {
+                        action = Some(BatchAction::ChooseFolder);
+                    }
+                    ui.horizontal(|ui| {
+                        row_label(ui, "Format");
+                        segmented(
+                            ui,
+                            &mut batch.output,
+                            &[(Output::Png, "PNG"), (Output::Jpeg, "JPG"), (Output::Text, "Text")],
+                        );
+                    });
+                });
+                hint(ui, "Saved as name-ascii. Files already in the folder are kept, never replaced.");
+                ui.add_space(8.0);
+
+                match &batch.running {
+                    Some(run) => {
+                        let text = format!("{} of {} · {}", run.done + 1, run.total, run.current);
+                        ui.add(egui::ProgressBar::new(run.done as f32 / run.total as f32).text(text));
+                        let stopping = run.cancel.load(Ordering::Relaxed);
+                        let label = if stopping { "Stopping after this photo…" } else { "Stop" };
+                        if ui.add_enabled(!stopping, egui::Button::new(label)).clicked() {
+                            run.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    None => {
+                        let ready = !batch.files.is_empty() && batch.out_dir.is_some();
+                        let label = match batch.files.len() {
+                            0 => "Render photos".to_owned(),
+                            1 => "Render 1 photo".to_owned(),
+                            n => format!("Render {n} photos"),
+                        };
+                        ui.add_enabled_ui(ready, |ui| {
+                            if primary_button(ui, &label).clicked() {
+                                action = Some(BatchAction::Start);
+                            }
+                        });
+                    }
+                }
+
+                match &batch.report {
+                    Some(Ok(report)) => {
+                        ui.add_space(6.0);
+                        let color = if report.failed.is_empty() { ACCENT } else { DANGER };
+                        ui.label(RichText::new(batch_summary(report)).color(color));
+                        if !report.failed.is_empty() {
+                            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                                for (path, reason) in &report.failed {
+                                    hint(ui, &format!("{}: {reason}", file_name(path)));
+                                }
+                            });
+                        }
+                    }
+                    Some(Err(e)) => {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(e).color(DANGER));
+                    }
+                    None => {}
+                }
+            });
+        if !open {
+            self.batch.open = false;
+        }
+        match action {
+            Some(BatchAction::ChoosePhotos) => self.choose_batch_photos(),
+            Some(BatchAction::ChooseFolder) => self.choose_batch_folder(),
+            Some(BatchAction::Start) => self.start_batch(ctx),
             None => {}
         }
     }
@@ -780,6 +1135,12 @@ impl App {
                 }
             });
         });
+        let many = ui
+            .add_sized([ui.available_width(), 28.0], egui::Button::new("Batch export…"))
+            .on_hover_text("Render many photos with this look. You can also drop several photos on the window.");
+        if many.clicked() {
+            action = Some(Export::Batch);
+        }
         action
     }
 
@@ -827,21 +1188,21 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_height(24.0);
             let pending = self.loading || self.exporting || self.sent_generation > self.shown_generation;
-            if pending && self.source.is_some() || self.loading {
+            if pending && self.source.is_some() || self.loading || self.batch.running.is_some() {
                 ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
             }
             let (text, color) = match &self.status {
                 Status::Idle(t) => (t.as_str(), MUTED),
                 Status::Working(t) => (t.as_str(), TEXT),
-                Status::Error(t) => (t.as_str(), Color32::from_rgb(255, 120, 110)),
+                Status::Error(t) => (t.as_str(), DANGER),
             };
             ui.label(RichText::new(text).color(color));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("scroll: zoom · drag: pan · double-click: fit")
-                        .font(FontId::monospace(11.0))
-                        .color(MUTED),
-                );
+                let (note, color) = match &self.batch.running {
+                    Some(run) => (format!("batch: {} of {}", run.done + 1, run.total), ACCENT),
+                    None => ("scroll: zoom · drag: pan · double-click: fit".to_owned(), MUTED),
+                };
+                ui.label(RichText::new(note).font(FontId::monospace(11.0)).color(color));
             });
         });
     }
@@ -1027,10 +1388,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
 
-        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-        if let Some(path) = dropped {
-            self.load(&ctx, path);
-        }
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        self.open_paths(&ctx, &dropped);
         let (open, save) = ctx.input(|i| {
             (i.modifiers.command && i.key_pressed(Key::O), i.modifiers.command && i.key_pressed(Key::S))
         });
@@ -1063,6 +1423,8 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(ui, |ui| self.canvas(ui));
+
+        self.batch_window(&ctx);
     }
 }
 
@@ -1072,6 +1434,19 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// One line saying what a batch did.
+fn batch_summary(report: &Report) -> String {
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let mut text = format!("Batch: {} saved", count(report.saved.len(), "render"));
+    if !report.failed.is_empty() {
+        text.push_str(&format!(", {} failed", count(report.failed.len(), "photo")));
+    }
+    if report.skipped > 0 {
+        text.push_str(&format!(", {} not started (stopped)", count(report.skipped, "photo")));
+    }
+    text
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -1213,6 +1588,80 @@ fn filter_chip(ui: &mut egui::Ui, width: f32, selected: bool, label: &str, swatc
         color,
     );
     response
+}
+
+/// A saved preset: click to apply it, or the cross on the right to delete it.
+/// Returns (apply clicked, delete clicked).
+fn preset_row(ui: &mut egui::Ui, name: &str, current: bool, changed: bool) -> (bool, bool) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let cross_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
+    let cross = ui.interact(cross_rect, response.id.with("delete"), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = match (current, response.hovered() || cross.hovered()) {
+            (true, _) => ACCENT_DIM,
+            (false, true) => SURFACE_HOVER,
+            (false, false) => SURFACE,
+        };
+        painter.rect_filled(rect, 6.0, fill);
+        if current {
+            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+        }
+        // Long names are cut off before the cross.
+        let room = Rect::from_min_max(rect.min, pos2(cross_rect.left() - 4.0, rect.bottom()));
+        let text = painter.with_clip_rect(room.intersect(ui.clip_rect()));
+        let y = rect.center().y;
+        let color = if current { ACCENT } else { TEXT };
+        let drawn = text.text(pos2(rect.left() + 10.0, y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), color);
+        if changed {
+            text.text(pos2(drawn.right() + 7.0, y), Align2::LEFT_CENTER, "edited", FontId::proportional(11.0), MUTED);
+        }
+        let (c, r) = (cross_rect.center(), 4.0);
+        let stroke = Stroke::new(1.5, if cross.hovered() { DANGER } else { MUTED });
+        painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
+        painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
+    }
+    let delete = cross.on_hover_text("Delete this preset").clicked();
+    (response.clicked() && !delete, delete)
+}
+
+/// A line in the batch window: what it is, the current choice, and a button
+/// to change it. Hovering the choice shows `full`. Returns whether the button
+/// was clicked.
+fn pick_row(ui: &mut egui::Ui, label: &str, value: &str, full: &str) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        row_label(ui, label);
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            clicked = ui.button("Choose…").clicked();
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                let text = RichText::new(value).font(FontId::monospace(11.5)).color(ACCENT);
+                ui.add(egui::Label::new(text).truncate()).on_hover_text(full);
+            });
+        });
+    });
+    clicked
+}
+
+/// The left column of the batch window's rows.
+fn row_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(vec2(62.0, 20.0), egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.set_width(62.0);
+        ui.label(text);
+    });
+}
+
+/// A folder path that fits on one line: when it is long, only its last two
+/// parts, which are the ones that tell folders apart.
+fn short_path(path: &Path) -> String {
+    let full = path.display().to_string();
+    if full.chars().count() <= 42 {
+        return full;
+    }
+    let mut tail: Vec<_> = path.components().rev().take(2).collect();
+    tail.reverse();
+    let tail: PathBuf = tail.into_iter().collect();
+    format!("…{}{}", std::path::MAIN_SEPARATOR, tail.display())
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {

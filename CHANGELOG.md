@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+### Added
+- Presets: save the current look (fineness, style, filter, characters, font
+  and tone) under a name and apply it to any other photo with one click.
+  Presets can be updated after further changes, replaced or deleted, and are
+  kept as small text files that can be copied to another computer.
+- Batch export: render any number of photos with the same look into a folder,
+  as PNG, JPG or text. Choose the photos in the window or drop several photos
+  (or a folder) on it. Existing files are never replaced, a photo that cannot
+  be read is reported without stopping the rest, and a batch can be stopped.
+- `--batch` command-line mode: render photos or whole folders with a saved
+  preset.
+
+### Changed
+- Fineness is remembered as it was set. A small photo is still limited to one
+  character per pixel, but it no longer lowers the setting for the next photo.
+
 ## 1.1.0
 
 ### Added
