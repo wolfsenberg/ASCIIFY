@@ -6,6 +6,7 @@
 
 use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
 use image::{imageops, DynamicImage, ImageBuffer, ImageEncoder, Rgb, RgbImage};
+use std::borrow::Cow;
 use rayon::prelude::*;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -17,13 +18,19 @@ const SUB_Y: usize = 3;
 const DIMS: usize = SUB_X * SUB_Y;
 
 pub const MIN_COLS: u32 = 30;
-pub const MAX_COLS: u32 = 1000;
-const MAX_ROWS: u32 = 3000;
+/// Finest setting. A photo may allow fewer: see [`max_cols`].
+pub const MAX_COLS: u32 = 2400;
+const MAX_ROWS: u32 = 4000;
 
-/// Smallest glyph cell width (px) used for export, so text is always crisp.
-const MIN_CELL_W: u32 = 10;
+/// Glyph cell width (px) an export aims for, so text is comfortably crisp.
+const CELL_W: u32 = 10;
+/// Smallest cell width an export may fall back to at the finest settings.
+const MIN_CELL_W: u32 = 5;
 const MAX_OUT_PIXELS: u64 = 100_000_000;
 const MAX_OUT_SIDE: u32 = 30_000;
+
+/// Pixel budget of the working copy of a photo.
+const WORK_PIXELS: f64 = 12_000_000.0;
 
 // ---------------------------------------------------------------- colour --
 
@@ -255,11 +262,16 @@ impl GlyphSet {
     /// of characters instead of long runs of the same one.
     #[inline]
     fn nearest(&self, target: &[f32; DIMS], tolerance: f32, seed: u32) -> usize {
+        const KEPT: usize = 128;
         let mean = target.iter().sum::<f32>() / DIMS as f32;
+        let mut kept = [0.0f32; KEPT];
         let mut best = 0;
         let mut best_d = f32::MAX;
         for i in 0..self.shape.len() {
             let d = self.distance(i, target, mean);
+            if let Some(slot) = kept.get_mut(i) {
+                *slot = d;
+            }
             if d < best_d {
                 best_d = d;
                 best = i;
@@ -272,7 +284,8 @@ impl GlyphSet {
         let mut near = [0u16; 16];
         let mut count = 0;
         for i in 0..self.shape.len() {
-            if count < near.len() && self.distance(i, target, mean) <= limit {
+            let d = kept.get(i).copied().unwrap_or_else(|| self.distance(i, target, mean));
+            if d <= limit && count < near.len() {
                 near[count] = i as u16;
                 count += 1;
             }
@@ -316,14 +329,50 @@ impl Atlas {
 
 // ---------------------------------------------------------------- source --
 
+type Linear16 = ImageBuffer<Rgb<u16>, Vec<u16>>;
+
 /// A loaded photo, reduced to what the engine needs.
 pub struct Source {
     pub name: String,
     pub width: u32,
     pub height: u32,
-    /// Linear-light working copy (at most ~2000 px wide: two samples per
-    /// column at the finest setting).
-    linear: ImageBuffer<Rgb<f32>, Vec<f32>>,
+    /// Linear-light working copies, each half the size of the one before.
+    /// The first holds up to two samples per column at the finest setting;
+    /// a render reads the smallest level that still has enough detail.
+    levels: Vec<Linear16>,
+}
+
+impl Source {
+    fn new(name: String, width: u32, height: u32, work: &RgbImage) -> Self {
+        let table = decode_lut();
+        let data: Vec<u16> = work
+            .as_raw()
+            .par_iter()
+            .map(|&v| (table[v as usize] * 65535.0 + 0.5) as u16)
+            .collect();
+        let first = Linear16::from_raw(work.width(), work.height(), data)
+            .expect("buffer matches the image dimensions");
+        let mut levels = vec![first];
+        loop {
+            let last = levels.last().expect("at least one level");
+            let (w, h) = last.dimensions();
+            if w.min(h) < 128 {
+                break;
+            }
+            let half = imageops::thumbnail(last, w.div_ceil(2), h.div_ceil(2));
+            levels.push(half);
+        }
+        Self { name, width, height, levels }
+    }
+
+    /// Smallest level that is at least `w` x `h`, or the largest one.
+    fn level_for(&self, w: u32, h: u32) -> &Linear16 {
+        self.levels
+            .iter()
+            .rev()
+            .find(|l| l.width() >= w && l.height() >= h)
+            .unwrap_or(&self.levels[0])
+    }
 }
 
 /// Decode a photo. Returns the engine source plus an sRGB preview no larger
@@ -348,27 +397,19 @@ pub fn load_source(path: &Path, max_preview_side: u32) -> Result<(Source, RgbIma
     if width == 0 || height == 0 {
         return Err("Image is empty".to_owned());
     }
-
-    let preview = shrink_to(full, |w, h| {
-        let side = w.max(h) as f64;
-        (max_preview_side as f64 / side).min(1.0)
-    });
-    let work = shrink_to(preview.clone(), |w, h| {
-        let by_width = (MAX_COLS * SUB_X as u32) as f64 / w as f64;
-        let by_area = (8_000_000.0 / (w as f64 * h as f64)).sqrt();
-        by_width.min(by_area).min(1.0)
-    });
-
-    let table = decode_lut();
-    let data: Vec<f32> = work.as_raw().par_iter().map(|&v| table[v as usize]).collect();
-    let linear = ImageBuffer::from_raw(work.width(), work.height(), data)
-        .ok_or_else(|| "Image is too large".to_owned())?;
-
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "photo".to_owned());
-    Ok((Source { name, width, height, linear }, preview))
+
+    let by_width = (MAX_COLS * SUB_X as u32) as f64 / width as f64;
+    let by_area = (WORK_PIXELS / (width as f64 * height as f64)).sqrt();
+    let work = shrink(&full, by_width.min(by_area));
+    let source = Source::new(name, width, height, &work);
+    drop(work);
+
+    let preview = shrink(&full, max_preview_side as f64 / width.max(height) as f64).into_owned();
+    Ok((source, preview))
 }
 
 fn flatten(img: DynamicImage) -> RgbImage {
@@ -389,15 +430,77 @@ fn flatten(img: DynamicImage) -> RgbImage {
     out
 }
 
-fn shrink_to(img: RgbImage, factor: impl Fn(u32, u32) -> f64) -> RgbImage {
-    let (w, h) = img.dimensions();
-    let f = factor(w, h);
-    if f >= 1.0 {
-        return img;
+/// The source pixels (and their weights) that feed one output coordinate.
+struct Taps {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+/// Triangle-filter taps for resizing `src` samples to `dst` samples: plain
+/// linear interpolation when enlarging, a wider area average when reducing.
+fn filter_taps(src: usize, dst: usize) -> Vec<Taps> {
+    let ratio = src as f32 / dst as f32;
+    let support = ratio.max(1.0);
+    (0..dst)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * ratio - 0.5;
+            let nearest = (center.round().max(0.0) as usize).min(src - 1);
+            let first = ((center - support).ceil().max(0.0) as usize).min(nearest);
+            let last = ((center + support).floor().max(0.0) as usize).clamp(nearest, src - 1);
+            let mut weights: Vec<f32> = (first..=last)
+                .map(|j| (1.0 - (j as f32 - center).abs() / support).max(0.0))
+                .collect();
+            let sum: f32 = weights.iter().sum();
+            if sum > 0.0 {
+                weights.iter_mut().for_each(|w| *w /= sum);
+                Taps { start: first, weights }
+            } else {
+                Taps { start: nearest, weights: vec![1.0] }
+            }
+        })
+        .collect()
+}
+
+/// Resize a working copy to `w` x `h` linear RGB samples (0..=1), in parallel.
+fn resample(level: &Linear16, w: usize, h: usize) -> Vec<f32> {
+    let src_w = level.width() as usize;
+    let src = level.as_raw();
+    let xs = filter_taps(src_w, w);
+    let ys = filter_taps(level.height() as usize, h);
+    let mut out = vec![0.0f32; w * h * 3];
+    out.par_chunks_mut(w * 3).zip(ys.par_iter()).for_each(|(row, ty)| {
+        for (px, tx) in row.chunks_exact_mut(3).zip(&xs) {
+            let mut sum = [0.0f32; 3];
+            for (dy, &wy) in ty.weights.iter().enumerate() {
+                let base = ((ty.start + dy) * src_w + tx.start) * 3;
+                let line = &src[base..base + tx.weights.len() * 3];
+                let mut line_sum = [0.0f32; 3];
+                for (p, &wx) in line.chunks_exact(3).zip(&tx.weights) {
+                    for k in 0..3 {
+                        line_sum[k] += p[k] as f32 * wx;
+                    }
+                }
+                for k in 0..3 {
+                    sum[k] += line_sum[k] * wy;
+                }
+            }
+            for k in 0..3 {
+                px[k] = sum[k] / 65535.0;
+            }
+        }
+    });
+    out
+}
+
+/// Scale an image down by `factor`; factors of 1 and above leave it untouched.
+fn shrink(img: &RgbImage, factor: f64) -> Cow<'_, RgbImage> {
+    if factor >= 1.0 {
+        return Cow::Borrowed(img);
     }
-    let nw = ((w as f64 * f).round() as u32).max(1);
-    let nh = ((h as f64 * f).round() as u32).max(1);
-    imageops::thumbnail(&img, nw, nh)
+    let (w, h) = img.dimensions();
+    let nw = ((w as f64 * factor).round() as u32).max(1);
+    let nh = ((h as f64 * factor).round() as u32).max(1);
+    Cow::Owned(imageops::thumbnail(img, nw, nh))
 }
 
 // -------------------------------------------------------------- geometry --
@@ -421,28 +524,56 @@ impl Geometry {
     }
 }
 
-/// Lay out `cols` characters across a `src_w` x `src_h` photo.
-///
-/// The output is never smaller than the photo and never uses glyphs smaller
-/// than `MIN_CELL_W`, so the render stays sharp; `scale` multiplies that.
-pub fn geometry(src_w: u32, src_h: u32, cols: u32, aspect: f32, scale: u32) -> Geometry {
-    let mut cols = cols.clamp(1, MAX_COLS);
-    // Extremely tall images: keep the row count sane.
-    let est_rows = cols as f64 * src_h as f64 / (src_w as f64 * aspect as f64);
-    if est_rows > MAX_ROWS as f64 {
-        cols = ((cols as f64 * MAX_ROWS as f64 / est_rows) as u32).max(1);
-    }
-    let base = ((src_w as f32 / cols as f32).ceil() as u32).max(MIN_CELL_W);
-    let mut cw = base * scale.max(1);
-    loop {
+impl Geometry {
+    fn new(src_w: u32, src_h: u32, cols: u32, cw: u32, aspect: f32) -> Self {
         let ch = ((cw as f32 * aspect).round() as u32).max(1);
         let rows = (cols as f64 * cw as f64 * src_h as f64 / (src_w as f64 * ch as f64))
             .round()
             .max(1.0) as u32;
-        let (w, h) = (cols * cw, rows * ch);
-        let fits = w as u64 * h as u64 <= MAX_OUT_PIXELS && w <= MAX_OUT_SIDE && h <= MAX_OUT_SIDE;
-        if fits || cw <= 4 {
-            return Geometry { cols, rows, cw, ch };
+        Self { cols, rows, cw, ch }
+    }
+
+    fn within_limits(&self) -> bool {
+        let (w, h) = (self.out_w() as u64, self.out_h() as u64);
+        w * h <= MAX_OUT_PIXELS
+            && w <= MAX_OUT_SIDE as u64
+            && h <= MAX_OUT_SIDE as u64
+            && self.rows <= MAX_ROWS
+    }
+}
+
+/// Finest setting a photo supports: at most one character per pixel (more
+/// would be invented detail), and no more than still exports within the
+/// output limits with legible glyphs.
+pub fn max_cols(src_w: u32, src_h: u32, aspect: f32) -> u32 {
+    let fits = |cols| Geometry::new(src_w, src_h, cols, MIN_CELL_W, aspect).within_limits();
+    let (mut lo, mut hi) = (1, MAX_COLS.min(src_w.max(MIN_COLS)));
+    if fits(hi) {
+        return hi;
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Lay out `cols` characters across a `src_w` x `src_h` photo.
+///
+/// The output is never smaller than the photo. Glyph cells are `CELL_W` px
+/// wide or more (times `scale`), shrinking towards `MIN_CELL_W` only when the
+/// render would otherwise exceed the output limits.
+pub fn geometry(src_w: u32, src_h: u32, cols: u32, aspect: f32, scale: u32) -> Geometry {
+    let cols = cols.clamp(1, max_cols(src_w, src_h, aspect));
+    let mut cw = ((src_w as f32 / cols as f32).ceil() as u32).max(CELL_W) * scale.max(1);
+    loop {
+        let geo = Geometry::new(src_w, src_h, cols, cw, aspect);
+        if geo.within_limits() || cw <= MIN_CELL_W {
+            return geo;
         }
         cw -= 1;
     }
@@ -458,6 +589,72 @@ pub enum Style {
     Photo,
     /// One ink colour on one paper colour.
     Mono,
+}
+
+/// Named gradient maps: dark tones take the first colour, light tones the
+/// last. Every gradient gets steadily lighter, so the photo keeps its shading.
+pub const GRADIENTS: &[(&str, &[[u8; 3]])] = &[
+    ("Synthwave", &[[13, 2, 33], [84, 19, 136], [217, 3, 104], [255, 138, 91], [255, 233, 168]]),
+    ("Cyber", &[[4, 8, 30], [150, 30, 160], [255, 70, 170], [60, 220, 240], [225, 255, 250]]),
+    ("Matrix", &[[0, 10, 2], [0, 90, 30], [0, 220, 90], [200, 255, 215]]),
+    ("Thermal", &[[0, 0, 4], [59, 15, 112], [182, 54, 121], [251, 136, 97], [252, 253, 191]]),
+    ("Ice", &[[2, 6, 23], [30, 58, 138], [56, 189, 248], [240, 249, 255]]),
+    ("Sunset", &[[26, 11, 46], [123, 45, 142], [242, 84, 91], [247, 178, 103], [255, 243, 214]]),
+    ("Amber", &[[13, 6, 0], [122, 59, 0], [255, 164, 28], [255, 240, 201]]),
+    ("Forest", &[[4, 19, 10], [31, 95, 58], [155, 214, 124], [244, 255, 217]]),
+];
+
+/// Colour treatment applied to the photo before it is turned into glyphs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Filter {
+    /// The photo's own colours.
+    None,
+    Grayscale,
+    Sepia,
+    /// Index into [`GRADIENTS`].
+    Gradient(usize),
+    /// Two-colour gradient map using `Params::duotone`.
+    Duotone,
+}
+
+impl Filter {
+    /// Every filter, in display order.
+    pub fn all() -> Vec<Filter> {
+        let mut all = vec![Filter::None, Filter::Grayscale, Filter::Sepia];
+        all.extend((0..GRADIENTS.len()).map(Filter::Gradient));
+        all.push(Filter::Duotone);
+        all
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::None => "Original",
+            Filter::Grayscale => "B&W",
+            Filter::Sepia => "Sepia",
+            Filter::Gradient(i) => GRADIENTS[i].0,
+            Filter::Duotone => "Duotone",
+        }
+    }
+
+    /// Look a filter up by its label, ignoring case (`"bw"` also means B&W).
+    pub fn from_name(name: &str) -> Option<Filter> {
+        let wanted = name.to_ascii_lowercase();
+        if wanted == "bw" || wanted == "none" {
+            return Some(if wanted == "bw" { Filter::Grayscale } else { Filter::None });
+        }
+        Filter::all().into_iter().find(|f| f.label().to_ascii_lowercase() == wanted)
+    }
+
+    /// Colours (dark to light, sRGB) that represent the filter, e.g. for a swatch.
+    pub fn swatch(self, duotone: [[u8; 3]; 2]) -> Vec<[u8; 3]> {
+        match self {
+            Filter::None => vec![[66, 99, 235], [224, 49, 98], [250, 176, 5], [64, 192, 87]],
+            Filter::Grayscale => vec![[0, 0, 0], [255, 255, 255]],
+            Filter::Sepia => vec![[20, 14, 8], [140, 110, 76], [255, 240, 206]],
+            Filter::Gradient(i) => GRADIENTS[i].1.to_vec(),
+            Filter::Duotone => duotone.to_vec(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -485,6 +682,18 @@ pub struct Params {
     /// 0..=1: how freely similar-looking characters are mixed.
     pub variety: f32,
     pub invert: bool,
+    /// Colour filter (ignored by `Style::Mono`, which has one ink colour).
+    pub filter: Filter,
+    /// 0..=1: blend between the photo's colours and the filtered ones.
+    pub filter_strength: f32,
+    /// Shadow and highlight colour of `Filter::Duotone` (sRGB).
+    pub duotone: [[u8; 3]; 2],
+    /// -180..=180 degrees around the colour wheel.
+    pub hue: f32,
+    /// -1..=1: cooler (blue) to warmer (orange).
+    pub warmth: f32,
+    /// Tone steps per channel; below 2 leaves tones continuous.
+    pub posterize: u32,
 }
 
 impl Default for Params {
@@ -503,6 +712,12 @@ impl Default for Params {
             weight: 0.5,
             variety: 0.5,
             invert: false,
+            filter: Filter::None,
+            filter_strength: 1.0,
+            duotone: [[24, 12, 64], [255, 214, 130]],
+            hue: 0.0,
+            warmth: 0.0,
+            posterize: 1,
         }
     }
 }
@@ -537,41 +752,145 @@ impl Grid {
     }
 }
 
-struct Tone {
+/// Linear light <-> the perceptual space the adjustments work in.
+#[inline]
+fn to_perceptual(v: f32) -> f32 {
+    v.max(0.0).powf(1.0 / 2.2)
+}
+
+#[inline]
+fn to_linear(v: f32) -> f32 {
+    v.clamp(0.0, 1.0).powf(2.2)
+}
+
+enum ColorMap {
+    None,
+    Grayscale,
+    Sepia,
+    /// Evenly spaced gradient stops, dark to light.
+    Stops(Vec<[f32; 3]>),
+}
+
+/// Tone and colour adjustments, applied to every sample of the photo.
+struct Grade {
     brightness: f32,
     contrast: f32,
     saturation: f32,
     invert: bool,
+    /// Hue rotation matrix.
+    hue: Option<[[f32; 3]; 3]>,
+    warmth: f32,
+    map: ColorMap,
+    strength: f32,
+    /// Posterize steps, 0 when off.
+    steps: f32,
+    neutral: bool,
 }
 
-impl Tone {
+impl Grade {
     fn new(p: &Params) -> Self {
         let contrast = if p.contrast >= 0.0 { 1.0 + p.contrast * 2.0 } else { 1.0 + p.contrast };
+        // A single ink colour cannot show colour treatments.
+        let colourful = p.style != Style::Mono;
+        let strength = p.filter_strength.clamp(0.0, 1.0);
+        let stops = |colors: &[[u8; 3]]| {
+            ColorMap::Stops(colors.iter().map(|&c| srgb_to_linear(c).map(to_perceptual)).collect())
+        };
+        let map = match p.filter {
+            _ if !colourful || strength == 0.0 => ColorMap::None,
+            Filter::None => ColorMap::None,
+            Filter::Grayscale => ColorMap::Grayscale,
+            Filter::Sepia => ColorMap::Sepia,
+            Filter::Gradient(i) => stops(GRADIENTS[i.min(GRADIENTS.len() - 1)].1),
+            Filter::Duotone => stops(&p.duotone),
+        };
+        let hue = (colourful && p.hue != 0.0).then(|| hue_rotation(p.hue));
+        let warmth = if colourful { p.warmth.clamp(-1.0, 1.0) } else { 0.0 };
+        let steps = if p.posterize >= 2 { p.posterize.min(64) as f32 } else { 0.0 };
+        let neutral = p.brightness == 0.0
+            && contrast == 1.0
+            && p.saturation == 1.0
+            && !p.invert
+            && hue.is_none()
+            && warmth == 0.0
+            && matches!(map, ColorMap::None)
+            && steps == 0.0;
         Self {
             brightness: p.brightness * 0.5,
             contrast,
             saturation: p.saturation,
             invert: p.invert,
+            hue,
+            warmth,
+            map,
+            strength,
+            steps,
+            neutral,
         }
-    }
-
-    fn is_neutral(&self) -> bool {
-        self.brightness == 0.0 && self.contrast == 1.0 && self.saturation == 1.0 && !self.invert
     }
 
     /// Linear in, linear out; adjustments happen in a perceptual space.
     fn apply(&self, c: [f32; 3]) -> [f32; 3] {
-        if self.is_neutral() {
+        if self.neutral {
             return c;
         }
-        let mut g = c.map(|v| v.max(0.0).powf(1.0 / 2.2));
+        let mut g = c.map(to_perceptual);
         if self.invert {
             g = g.map(|v| 1.0 - v);
         }
         g = g.map(|v| ((v - 0.5) * self.contrast + 0.5 + self.brightness).clamp(0.0, 1.0));
         let l = luma(g);
-        g.map(|v| (l + (v - l) * self.saturation).clamp(0.0, 1.0).powf(2.2))
+        g = g.map(|v| (l + (v - l) * self.saturation).clamp(0.0, 1.0));
+        if let Some(m) = &self.hue {
+            g = [0, 1, 2].map(|r| (m[r][0] * g[0] + m[r][1] * g[1] + m[r][2] * g[2]).clamp(0.0, 1.0));
+        }
+        if self.warmth != 0.0 {
+            g[0] = (g[0] * (1.0 + 0.18 * self.warmth)).clamp(0.0, 1.0);
+            g[2] = (g[2] * (1.0 - 0.18 * self.warmth)).clamp(0.0, 1.0);
+        }
+        let mapped = match &self.map {
+            ColorMap::None => None,
+            ColorMap::Grayscale => Some([luma(g); 3]),
+            ColorMap::Sepia => Some([
+                (0.393 * g[0] + 0.769 * g[1] + 0.189 * g[2]).min(1.0),
+                (0.349 * g[0] + 0.686 * g[1] + 0.168 * g[2]).min(1.0),
+                (0.272 * g[0] + 0.534 * g[1] + 0.131 * g[2]).min(1.0),
+            ]),
+            ColorMap::Stops(stops) => Some(sample_gradient(stops, luma(g))),
+        };
+        if let Some(m) = mapped {
+            g = [0, 1, 2].map(|k| g[k] + (m[k] - g[k]) * self.strength);
+        }
+        if self.steps > 0.0 {
+            let n = self.steps - 1.0;
+            g = g.map(|v| (v * n).round() / n);
+        }
+        g.map(to_linear)
     }
+}
+
+/// Colour at position `t` (0..=1) along evenly spaced gradient stops.
+fn sample_gradient(stops: &[[f32; 3]], t: f32) -> [f32; 3] {
+    match stops {
+        [] => [t; 3],
+        [only] => *only,
+        _ => {
+            let pos = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+            let i = (pos as usize).min(stops.len() - 2);
+            let f = pos - i as f32;
+            [0, 1, 2].map(|k| stops[i][k] + (stops[i + 1][k] - stops[i][k]) * f)
+        }
+    }
+}
+
+/// Matrix that rotates hue by `degrees` while keeping brightness.
+fn hue_rotation(degrees: f32) -> [[f32; 3]; 3] {
+    let (s, c) = degrees.to_radians().sin_cos();
+    [
+        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+    ]
 }
 
 /// Turn the photo into a character grid.
@@ -579,12 +898,14 @@ pub fn build_grid(src: &Source, face: &Typeface, set: &GlyphSet, geo: Geometry, 
     let cols = geo.cols as usize;
     let rows = geo.rows as usize;
     let (sw, sh) = (cols * SUB_X, rows * SUB_Y);
-    let small = imageops::resize(&src.linear, sw as u32, sh as u32, imageops::FilterType::Triangle);
-    let px = small.as_raw();
+    let samples = resample(src.level_for(sw as u32, sh as u32), sw, sh);
+    let px = &samples;
 
-    let tone = Tone::new(p);
+    let grade = Grade::new(p);
     let edge_gain = 1.0 + p.edge.max(0.0);
     let density_exp = 1.0 / p.density.clamp(0.2, 4.0);
+    // Ink density curve; the common neutral setting skips the power function.
+    let dense = |t: f32| if density_exp == 1.0 { t } else { t.powf(density_exp) };
     let tolerance = p.variety.clamp(0.0, 1.0) * 0.012;
     let backdrop = srgb_to_linear(p.backdrop);
     let ink = srgb_to_linear(p.ink);
@@ -604,11 +925,11 @@ pub fn build_grid(src: &Source, face: &Typeface, set: &GlyphSet, geo: Geometry, 
             for sy in 0..SUB_Y {
                 for sx in 0..SUB_X {
                     let i = ((r * SUB_Y + sy) * sw + c * SUB_X + sx) * 3;
-                    let s = tone.apply([px[i], px[i + 1], px[i + 2]]);
+                    let s = grade.apply([px[i], px[i + 1], px[i + 2]]);
                     for k in 0..3 {
                         avg[k] += s[k] / DIMS as f32;
                     }
-                    light[sy * SUB_X + sx] = luma(s).max(0.0).powf(1.0 / 2.2);
+                    light[sy * SUB_X + sx] = to_perceptual(luma(s));
                 }
             }
 
@@ -619,7 +940,7 @@ pub fn build_grid(src: &Source, face: &Typeface, set: &GlyphSet, geo: Geometry, 
                 - 0.5;
             let mean = light.iter().sum::<f32>() / DIMS as f32;
             // Ink amount this cell asks for, before noise and glyph rounding.
-            let wanted = (if dark_ink { 1.0 - mean } else { mean }).powf(density_exp);
+            let wanted = dense(if dark_ink { 1.0 - mean } else { mean });
             // On a solid backdrop a colour can only be as strong as the ink
             // that carries it, so vivid cells get pulled towards heavier glyphs.
             let boost = if p.style == Style::Color {
@@ -638,7 +959,7 @@ pub fn build_grid(src: &Source, face: &Typeface, set: &GlyphSet, geo: Geometry, 
                 let t = mean + (light[k] - mean) * edge_gain + noise * DITHER;
                 let t = t.clamp(0.0, 1.0);
                 let t = if dark_ink { 1.0 - t } else { t };
-                target[k] = (t.powf(density_exp) + boost).min(1.0);
+                target[k] = (dense(t) + boost).min(1.0);
             }
             let seed = (c as u32).wrapping_mul(0x9E37_79B1) ^ (r as u32).wrapping_mul(0x85EB_CA77);
             let seed = (seed ^ (seed >> 15)).wrapping_mul(0x2C1B_3C6D) >> 8;
@@ -762,8 +1083,8 @@ pub fn render(grid: &Grid, atlas: &Atlas, c0: usize, r0: usize, c1: usize, r1: u
                         _ => {
                             // Blend in linear light so partial coverage is exact.
                             let t = a as f32 / 255.0;
-                            for k in 0..3 {
-                                px[k] = encode(lut, cell.bg[k] + (cell.fg[k] - cell.bg[k]) * t);
+                            for (k, out) in px.iter_mut().enumerate() {
+                                *out = encode(lut, cell.bg[k] + (cell.fg[k] - cell.bg[k]) * t);
                             }
                         }
                     }
@@ -811,14 +1132,7 @@ mod tests {
     use super::*;
 
     fn flat_source(w: u32, h: u32, srgb: [u8; 3]) -> Source {
-        let lin = srgb_to_linear(srgb);
-        let data: Vec<f32> = (0..w * h).flat_map(|_| lin).collect();
-        Source {
-            name: "flat".into(),
-            width: w,
-            height: h,
-            linear: ImageBuffer::from_raw(w, h, data).unwrap(),
-        }
+        Source::new("flat".into(), w, h, &RgbImage::from_pixel(w, h, Rgb(srgb)))
     }
 
     fn mean_linear(buf: &RgbBuf) -> [f32; 3] {
@@ -835,12 +1149,123 @@ mod tests {
 
     #[test]
     fn geometry_keeps_aspect_and_size() {
-        for &(w, h, cols) in &[(6000u32, 4000u32, 200u32), (1080, 1920, 400), (800, 600, 1000)] {
+        for &(w, h, cols) in &[(6000u32, 4000u32, 200u32), (1080, 1920, 400), (800, 600, 800)] {
             let g = geometry(w, h, cols, 1.7, 1);
+            assert_eq!(g.cols, cols);
             assert!(g.out_w() >= w, "output must not be smaller than the photo");
             let src = w as f64 / h as f64;
             let out = g.out_w() as f64 / g.out_h() as f64;
             assert!((src / out - 1.0).abs() < 0.01, "aspect drifted: {src} vs {out}");
+        }
+    }
+
+    #[test]
+    fn finest_setting_stays_within_output_limits() {
+        let shapes = [(6000u32, 4000u32), (4000, 6000), (1080, 1920), (3840, 2160), (500, 500), (300, 9000), (9000, 300)];
+        for &(w, h) in &shapes {
+            let most = max_cols(w, h, 1.74);
+            assert!((1..=MAX_COLS).contains(&most));
+            assert!(most <= w.max(MIN_COLS), "{w}x{h}: more characters than pixels");
+            for scale in 1..=4 {
+                let g = geometry(w, h, MAX_COLS, 1.74, scale);
+                assert_eq!(g.cols, most, "{w}x{h}: finest setting should be reachable");
+                assert!(g.within_limits(), "{w}x{h} at {scale}x exceeds limits: {g:?}");
+                assert!(g.cw >= MIN_CELL_W, "{w}x{h}: glyphs too small to read: {g:?}");
+            }
+        }
+        assert_eq!(max_cols(6000, 4000, 1.74), MAX_COLS, "a 3:2 photo supports the finest setting");
+        assert_eq!(max_cols(1920, 1080, 1.74), 1920, "one character per pixel at most");
+    }
+
+    #[test]
+    fn smaller_working_copies_give_the_same_render() {
+        // A smooth gradient must look the same whichever pyramid level is read.
+        let img = RgbImage::from_fn(1600, 1200, |x, y| Rgb([(x / 7) as u8, (y / 5) as u8, 128]));
+        let src = Source::new("gradient".into(), 1600, 1200, &img);
+        assert!(src.levels.len() >= 3);
+        let face = Typeface::builtin();
+        let set = GlyphSet::new(&face, &face.resolve_chars(" .:-=+*#%@"), 0.5);
+        let geo = geometry(1600, 1200, 60, face.aspect, 1);
+        let p = Params { style: Style::Photo, ..Params::default() };
+        let from_pyramid = mean_linear(&render_full(&build_grid(&src, &face, &set, geo, &p)));
+        let full_only = Source { levels: vec![src.levels[0].clone()], ..flat_source(1600, 1200, [0; 3]) };
+        let from_full = mean_linear(&render_full(&build_grid(&full_only, &face, &set, geo, &p)));
+        for k in 0..3 {
+            assert!((from_pyramid[k] - from_full[k]).abs() < 0.004, "{from_pyramid:?} vs {from_full:?}");
+        }
+    }
+
+    #[test]
+    fn resampling_is_exact() {
+        // A flat image stays flat at any size.
+        let flat = Linear16::from_pixel(37, 23, Rgb([1000, 30000, 65535]));
+        for (w, h) in [(5, 3), (37, 23), (120, 90)] {
+            for px in resample(&flat, w, h).chunks_exact(3) {
+                let want = [1000.0, 30000.0, 65535.0].map(|v: f32| v / 65535.0);
+                for k in 0..3 {
+                    assert!((px[k] - want[k]).abs() < 1e-5, "{w}x{h}: {px:?}");
+                }
+            }
+        }
+        // Same size in, same size out: every sample is returned unchanged.
+        let ramp = Linear16::from_fn(16, 8, |x, y| Rgb([(x * 4000) as u16, (y * 8000) as u16, 7]));
+        let same = resample(&ramp, 16, 8);
+        for (got, want) in same.iter().zip(ramp.as_raw()) {
+            assert!((got - *want as f32 / 65535.0).abs() < 1e-6);
+        }
+        // Halving a horizontal ramp keeps it a ramp with the same average.
+        let half = resample(&ramp, 8, 8);
+        let mean = |v: &[f32]| v.iter().step_by(3).sum::<f32>() / (v.len() / 3) as f32;
+        assert!((mean(&half) - mean(&same)).abs() < 2e-3);
+        assert!(half.chunks_exact(3).take(8).map(|p| p[0]).collect::<Vec<_>>().windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn filters_behave() {
+        let colour = [0.6, 0.2, 0.05];
+        let graded = |p: Params| Grade::new(&p).apply(colour);
+        let base = Params { style: Style::Photo, ..Params::default() };
+
+        // No filter and zero strength both leave colours untouched.
+        assert_eq!(graded(base.clone()), colour);
+        let off = graded(Params { filter: Filter::Sepia, filter_strength: 0.0, ..base.clone() });
+        assert_eq!(off, colour);
+
+        // Grayscale removes colour but keeps brightness.
+        let gray = graded(Params { filter: Filter::Grayscale, ..base.clone() });
+        assert!((gray[0] - gray[1]).abs() < 1e-6 && (gray[1] - gray[2]).abs() < 1e-6);
+        let before = luma(colour.map(to_perceptual));
+        assert!((to_perceptual(gray[0]) - before).abs() < 1e-4);
+
+        // Gradient maps send black to the first stop and white to the last.
+        for (i, (name, stops)) in GRADIENTS.iter().enumerate() {
+            let grade = Grade::new(&Params { filter: Filter::Gradient(i), ..base.clone() });
+            let (first, last) = (srgb_to_linear(stops[0]), srgb_to_linear(stops[stops.len() - 1]));
+            let (dark, light) = (grade.apply([0.0; 3]), grade.apply([1.0; 3]));
+            for k in 0..3 {
+                assert!((dark[k] - first[k]).abs() < 1e-3, "{name}: black maps to {dark:?}");
+                assert!((light[k] - last[k]).abs() < 1e-3, "{name}: white maps to {light:?}");
+            }
+            // ...and get steadily lighter in between, so shading survives.
+            let lightness: Vec<f32> = stops.iter().map(|&c| luma(srgb_to_linear(c))).collect();
+            assert!(lightness.windows(2).all(|w| w[0] < w[1]), "{name} is not dark-to-light");
+        }
+
+        // Mono has one ink colour, so colour filters are ignored there.
+        let mono = graded(Params { style: Style::Mono, filter: Filter::Gradient(0), hue: 90.0, ..base.clone() });
+        assert_eq!(mono, colour);
+
+        // Posterize leaves at most `n` distinct levels.
+        let grade = Grade::new(&Params { posterize: 4, ..base.clone() });
+        let mut levels: Vec<u32> = (0..=100)
+            .map(|i| (to_perceptual(grade.apply([i as f32 / 100.0; 3])[0]) * 1000.0).round() as u32)
+            .collect();
+        levels.dedup();
+        assert_eq!(levels.len(), 4);
+
+        // Every filter can be found again by its label.
+        for f in Filter::all() {
+            assert_eq!(Filter::from_name(f.label()), Some(f));
         }
     }
 
