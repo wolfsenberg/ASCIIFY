@@ -40,9 +40,9 @@ fn main() {
     }
 }
 
-/// Headless render: `asciify --cli <photo> <out.png|jpg|txt> [columns] [color|photo|mono] [scale]`
+/// Headless render: `asciify --cli <photo> <out.png|jpg|txt> [columns] [color|photo|mono] [scale] [filter]`
 fn cli(args: &[String]) -> Result<(), String> {
-    let usage = "usage: asciify --cli <photo> <out.png|jpg|txt> [columns] [color|photo|mono] [scale]";
+    let usage = "usage: asciify --cli <photo> <out.png|jpg|txt> [columns] [color|photo|mono] [scale] [filter]";
     let input = args.first().ok_or(usage)?;
     let output = PathBuf::from(args.get(1).ok_or(usage)?);
     let cols: u32 = args.get(2).map(|s| s.parse().map_err(|_| usage)).transpose()?.unwrap_or(200);
@@ -53,12 +53,19 @@ fn cli(args: &[String]) -> Result<(), String> {
         Some(_) => return Err(usage.to_owned()),
     };
     let scale: u32 = args.get(4).map(|s| s.parse().map_err(|_| usage)).transpose()?.unwrap_or(1);
+    let filter = match args.get(5) {
+        None => engine::Filter::None,
+        Some(name) => engine::Filter::from_name(name).ok_or_else(|| {
+            let names: Vec<&str> = engine::Filter::all().into_iter().map(engine::Filter::label).collect();
+            format!("unknown filter '{name}'. Available: {}", names.join(", "))
+        })?,
+    };
 
     let t = std::time::Instant::now();
     let (source, _) = engine::load_source(Path::new(input), 4096)?;
     let face = engine::Typeface::builtin();
     let chars = face.resolve_chars(&(' '..='~').collect::<String>());
-    let params = engine::Params { style, ..engine::Params::default() };
+    let params = engine::Params { style, filter, ..engine::Params::default() };
     let set = engine::GlyphSet::new(&face, &chars, params.weight);
     let cols = cols.clamp(engine::MIN_COLS, engine::MAX_COLS);
     let geo = engine::geometry(source.width, source.height, cols, face.aspect, scale);

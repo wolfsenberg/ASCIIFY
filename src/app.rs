@@ -1,6 +1,8 @@
 //! The desktop UI: controls on the left, live zoomable preview on the right.
 
-use crate::engine::{self, Atlas, Geometry, GlyphSet, Grid, ImageFormat, Params, Source, Style, Typeface};
+use crate::engine::{
+    self, Atlas, Filter, Geometry, GlyphSet, Grid, ImageFormat, Params, Source, Style, Typeface,
+};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Key,
     Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
@@ -133,7 +135,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            cols: 260,
+            cols: 400,
             export_scale: 1,
             charset: 0,
             custom_chars: " .:oO0@#".to_owned(),
@@ -244,6 +246,14 @@ impl View {
     fn fit() -> Self {
         Self { zoom: 1.0, center: vec2(0.5, 0.5) }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Export {
+    Png,
+    Jpeg,
+    TextFile,
+    Clipboard,
 }
 
 enum Status {
@@ -534,24 +544,41 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.add_space(16.0);
         ui.label(RichText::new("ASCIIFY").font(FontId::monospace(24.0)).color(ACCENT));
-        ui.label(RichText::new("photo → fine ASCII render").font(FontId::monospace(11.0)).color(MUTED));
+        ui.label(
+            RichText::new(concat!("photo → fine ASCII render · v", env!("CARGO_PKG_VERSION")))
+                .font(FontId::monospace(11.0))
+                .color(MUTED),
+        );
         ui.add_space(10.0);
         if primary_button(ui, "Open photo…").on_hover_text("Ctrl+O, or drop a file on the window").clicked() {
             self.open_dialog(&ctx);
         }
         ui.add_space(4.0);
 
+        // Export stays pinned to the bottom; everything else scrolls above it.
+        let export = egui::Panel::bottom(Id::new("export"))
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 14 }))
+            .show(ui, |ui| self.export_controls(ui))
+            .inner;
+
+        let mut load_font = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let s = &mut self.settings;
 
             section(ui, "DETAIL");
+            let finest = match &self.source {
+                Some(src) => engine::max_cols(src.width, src.height, self.faces[s.face].aspect),
+                None => engine::MAX_COLS,
+            };
             let readout = match self.geo {
                 Some(g) => format!("{} × {} characters", g.cols, g.rows),
                 None => format!("{} characters wide", s.cols),
             };
             slider_block(ui, "Fineness", &readout, ACCENT, |ui| {
                 ui.add(
-                    egui::Slider::new(&mut s.cols, engine::MIN_COLS..=engine::MAX_COLS)
+                    egui::Slider::new(&mut s.cols, engine::MIN_COLS.min(finest)..=finest)
                         .logarithmic(true)
                         .show_value(false),
                 )
@@ -606,6 +633,49 @@ impl App {
                 }
             }
 
+            section(ui, "FILTER");
+            let colourful = s.params.style != Style::Mono;
+            if !colourful {
+                hint(ui, "Mono draws with one ink colour, so colour filters apply to Photo and Colour only.");
+            }
+            ui.add_enabled_ui(colourful, |ui| {
+                filter_grid(ui, &mut s.params.filter, s.params.duotone);
+                if s.params.filter == Filter::Duotone {
+                    ui.horizontal(|ui| {
+                        ui.label("Shadows");
+                        ui.color_edit_button_srgb(&mut s.params.duotone[0]);
+                        ui.label("Highlights");
+                        ui.color_edit_button_srgb(&mut s.params.duotone[1]);
+                    });
+                }
+                if s.params.filter != Filter::None {
+                    slider(ui, "Filter strength", &mut s.params.filter_strength, 0.0..=1.0, 1.0);
+                }
+                slider_with(ui, "Hue shift", &mut s.params.hue, -180.0..=180.0, 0.0, |v| format!("{v:+.0}°"));
+                slider(ui, "Warmth", &mut s.params.warmth, -1.0..=1.0, 0.0);
+            });
+            let steps = match s.params.posterize {
+                0 | 1 => "off".to_owned(),
+                n => format!("{n} levels"),
+            };
+            let posterize = slider_block(ui, "Posterize", &steps, MUTED, |ui| {
+                ui.add(egui::Slider::new(&mut s.params.posterize, 1..=8).show_value(false))
+            });
+            if posterize.on_hover_text("Fewer tone steps for a graphic look. Double-click to reset").double_clicked() {
+                s.params.posterize = 1;
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                if ui.small_button("Reset filter").clicked() {
+                    let d = Params::default();
+                    let p = &mut s.params;
+                    p.filter = d.filter;
+                    p.filter_strength = d.filter_strength;
+                    p.hue = d.hue;
+                    p.warmth = d.warmth;
+                    p.posterize = d.posterize;
+                }
+            });
+
             section(ui, "CHARACTERS");
             let width = ui.available_width();
             egui::ComboBox::from_id_salt("charset")
@@ -624,7 +694,6 @@ impl App {
                         .hint_text("Type the characters to use"),
                 );
             }
-            let mut load_font = false;
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("font")
                     .width(width - 74.0)
@@ -660,52 +729,58 @@ impl App {
                     }
                 });
             });
-
-            section(ui, "EXPORT");
-            let size = match self.geo {
-                Some(g) => format!("{} × {} px", g.out_w(), g.out_h()),
-                None => "—".to_owned(),
-            };
-            value_row(ui, "Output size", &size);
-            segmented(ui, &mut s.export_scale, &[(1, "1×"), (2, "2×"), (3, "3×"), (4, "4×")]);
-            hint(ui, "Never smaller than your photo. Glyphs are redrawn at full size, so they stay sharp at any scale.");
-
-            let ready = self.grid.is_some() && !self.exporting;
-            let mut action = None;
-            ui.add_enabled_ui(ready, |ui| {
-                if primary_button(ui, "Save PNG").on_hover_text("Ctrl+S").clicked() {
-                    action = Some(0);
-                }
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 16.0) / 3.0;
-                    for (i, label) in ["JPG", "Text file", "Copy text"].into_iter().enumerate() {
-                        if ui.add_sized([w, 28.0], egui::Button::new(label)).clicked() {
-                            action = Some(i + 1);
-                        }
-                    }
-                });
-            });
-            ui.add_space(18.0);
-
-            if load_font {
-                self.load_font_dialog();
-            }
-            match action {
-                Some(0) => self.export_image(ImageFormat::Png),
-                Some(1) => self.export_image(ImageFormat::Jpeg),
-                Some(2) => self.export_text(),
-                Some(3) => {
-                    if let Some(grid) = &self.grid {
-                        ctx.copy_text(grid.to_text());
-                        self.status = Status::Idle(format!(
-                            "Copied {} × {} characters",
-                            grid.geo.cols, grid.geo.rows
-                        ));
-                    }
-                }
-                _ => {}
-            }
+            ui.add_space(12.0);
         });
+
+        if load_font {
+            self.load_font_dialog();
+        }
+        match export {
+            Some(Export::Png) => self.export_image(ImageFormat::Png),
+            Some(Export::Jpeg) => self.export_image(ImageFormat::Jpeg),
+            Some(Export::TextFile) => self.export_text(),
+            Some(Export::Clipboard) => {
+                if let Some(grid) = &self.grid {
+                    ctx.copy_text(grid.to_text());
+                    self.status = Status::Idle(format!(
+                        "Copied {} × {} characters",
+                        grid.geo.cols, grid.geo.rows
+                    ));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Output size and save buttons. Returns what the user asked for, if anything.
+    fn export_controls(&mut self, ui: &mut egui::Ui) -> Option<Export> {
+        section(ui, "EXPORT");
+        let size = match self.geo {
+            Some(g) => format!("{} × {} px", g.out_w(), g.out_h()),
+            None => "—".to_owned(),
+        };
+        value_row(ui, "Output size", &size);
+        segmented(ui, &mut self.settings.export_scale, &[(1, "1×"), (2, "2×"), (3, "3×"), (4, "4×")]);
+
+        let mut action = None;
+        ui.add_enabled_ui(self.grid.is_some() && !self.exporting, |ui| {
+            let save = primary_button(ui, "Save PNG").on_hover_text(
+                "Ctrl+S. Never smaller than your photo; glyphs are redrawn at full size, so they stay sharp.",
+            );
+            if save.clicked() {
+                action = Some(Export::Png);
+            }
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 16.0) / 3.0;
+                let others = [("JPG", Export::Jpeg), ("Text file", Export::TextFile), ("Copy text", Export::Clipboard)];
+                for (label, export) in others {
+                    if ui.add_sized([w, 28.0], egui::Button::new(label)).clicked() {
+                        action = Some(export);
+                    }
+                }
+            });
+        });
+        action
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -844,8 +919,8 @@ impl App {
         let mut r1 = ((u1.y * rows as f32).ceil() as usize).clamp(r0 + 1, rows);
 
         let max_side = ctx.input(|i| i.max_texture_side).min(8192);
-        let mut cw = ((size.x / cols as f32 * ppp).round() as usize).clamp(2, 72);
-        while cw > 2 && ((c1 - c0) * cw > max_side || (r1 - r0) * grid.face.cell_h(cw) > max_side) {
+        let mut cw = ((size.x / cols as f32 * ppp).round() as usize).clamp(1, 72);
+        while cw > 1 && ((c1 - c0) * cw > max_side || (r1 - r0) * grid.face.cell_h(cw) > max_side) {
             cw -= 1;
         }
         r1 = r1.min(r0 + (max_side / grid.face.cell_h(cw)).max(1));
@@ -1020,7 +1095,19 @@ fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
 
 /// Labelled slider with its value on the right. Double-click resets it.
 fn slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32) {
-    let readout = format!("{value:.2}");
+    slider_with(ui, label, value, range, default, |v| format!("{v:.2}"));
+}
+
+/// Like [`slider`], with a custom readout.
+fn slider_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+    readout: impl Fn(f32) -> String,
+) {
+    let readout = readout(*value);
     let response = slider_block(ui, label, &readout, MUTED, |ui| {
         ui.add(egui::Slider::new(value, range).show_value(false))
     });
@@ -1067,6 +1154,65 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(
             }
         }
     });
+}
+
+/// Two-column grid of filter chips, each with a swatch of its colours.
+fn filter_grid(ui: &mut egui::Ui, current: &mut Filter, duotone: [[u8; 3]; 2]) {
+    let gap = 6.0;
+    let width = (ui.available_width() - gap) / 2.0;
+    for pair in Filter::all().chunks(2) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &filter in pair {
+                let selected = filter == *current;
+                if filter_chip(ui, width, selected, filter.label(), &filter.swatch(duotone)).clicked() {
+                    *current = filter;
+                }
+            }
+        });
+    }
+}
+
+fn filter_chip(ui: &mut egui::Ui, width: f32, selected: bool, label: &str, swatch: &[[u8; 3]]) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    let fill = match (selected, response.hovered()) {
+        (true, _) => ACCENT_DIM,
+        (false, true) => SURFACE_HOVER,
+        (false, false) => SURFACE,
+    };
+    painter.rect_filled(rect, 6.0, fill);
+    if selected {
+        painter.rect_stroke(rect, 6.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+    }
+
+    // Swatch: the filter's colours from dark to light, drawn as thin strips.
+    let bar = Rect::from_min_size(rect.min + vec2(7.0, 8.0), vec2(26.0, rect.height() - 16.0));
+    let strips = 13;
+    for i in 0..strips {
+        let pos = i as f32 / (strips - 1) as f32 * (swatch.len() - 1) as f32;
+        let a = (pos as usize).min(swatch.len().saturating_sub(2));
+        let b = (a + 1).min(swatch.len() - 1);
+        let f = pos - a as f32;
+        let mix = |k: usize| (swatch[a][k] as f32 + (swatch[b][k] as f32 - swatch[a][k] as f32) * f) as u8;
+        let x0 = bar.left() + bar.width() * i as f32 / strips as f32;
+        let x1 = bar.left() + bar.width() * (i + 1) as f32 / strips as f32 + 0.5;
+        let strip = Rect::from_min_max(pos2(x0, bar.top()), pos2(x1.min(bar.right()), bar.bottom()));
+        painter.rect_filled(strip, 0.0, Color32::from_rgb(mix(0), mix(1), mix(2)));
+    }
+
+    let color = if selected { ACCENT } else { TEXT };
+    painter.text(
+        pos2(bar.right() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        color,
+    );
+    response
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
