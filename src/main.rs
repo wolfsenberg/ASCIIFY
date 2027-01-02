@@ -3,7 +3,11 @@
 mod app;
 mod batch;
 mod engine;
+mod guide;
+mod intro;
 mod preset;
+mod sample;
+mod ui;
 
 use std::path::{Path, PathBuf};
 
@@ -31,9 +35,11 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("ASCIIFY")
-            .with_inner_size([1400.0, 880.0])
-            .with_min_inner_size([920.0, 600.0])
-            .with_icon(app::icon()),
+            // Starts maximized; this is the size it goes back to.
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([480.0, 420.0])
+            .with_maximized(true)
+            .with_icon(ui::icon()),
         centered: true,
         ..Default::default()
     };

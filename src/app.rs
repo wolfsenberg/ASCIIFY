@@ -4,108 +4,24 @@ use crate::batch::{self, Output, Recipe, Report};
 use crate::engine::{
     self, Atlas, Faces, Filter, Geometry, GlyphSet, Grid, ImageFormat, Params, Source, Style, Typeface,
 };
+use crate::guide::{Guide, Outcome, Spot, Spots};
+use crate::intro::Intro;
 use crate::preset::{self, same_name, Look, Preset, CHARSETS, CUSTOM_SET};
+use crate::sample;
+use crate::ui::{
+    apply_theme, bold, check_mark, choice_button, compare_divider, drop_overlay, error_notice, filter_grid, fold,
+    heading, hint, pick_row, preset_row, primary_button, readout, row_label, segmented, slider, slider_block,
+    slider_with, style_picker, value_row, CANVAS, MUTED, PANEL, TEXT, WHITE,
+};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Key,
-    Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    self, pos2, vec2, Align, Align2, Color32, ColorImage, CursorIcon, FontId, Id, Key, Margin, Rect, RichText,
+    Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-
-// ---------------------------------------------------------------- theme --
-
-const BG: Color32 = Color32::from_rgb(8, 9, 10);
-const PANEL: Color32 = Color32::from_rgb(16, 17, 20);
-const SURFACE: Color32 = Color32::from_rgb(27, 29, 34);
-const SURFACE_HOVER: Color32 = Color32::from_rgb(38, 41, 48);
-const LINE: Color32 = Color32::from_rgb(44, 47, 55);
-const TEXT: Color32 = Color32::from_rgb(222, 224, 228);
-const MUTED: Color32 = Color32::from_rgb(128, 134, 145);
-const ACCENT: Color32 = Color32::from_rgb(200, 245, 90);
-const ACCENT_DIM: Color32 = Color32::from_rgb(62, 78, 26);
-const ON_ACCENT: Color32 = Color32::from_rgb(14, 18, 6);
-const DANGER: Color32 = Color32::from_rgb(255, 120, 110);
-
-fn apply_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = PANEL;
-    v.window_fill = SURFACE;
-    v.window_stroke = Stroke::new(1.0, LINE);
-    v.extreme_bg_color = Color32::from_rgb(10, 11, 13);
-    v.faint_bg_color = SURFACE;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT_DIM;
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
-    v.slider_trailing_fill = true;
-    v.handle_shape = egui::style::HandleShape::Circle;
-    let radius = CornerRadius::same(6);
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = radius;
-    }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.inactive.bg_fill = SURFACE;
-    v.widgets.inactive.weak_bg_fill = SURFACE;
-    v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.hovered.bg_fill = SURFACE_HOVER;
-    v.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    v.widgets.active.bg_fill = SURFACE_HOVER;
-    v.widgets.active.weak_bg_fill = SURFACE_HOVER;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    v.widgets.open.bg_fill = SURFACE_HOVER;
-    v.widgets.open.weak_bg_fill = SURFACE_HOVER;
-    ctx.set_visuals(v);
-    ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = vec2(8.0, 7.0);
-        s.spacing.button_padding = vec2(10.0, 6.0);
-        s.spacing.interact_size.y = 26.0;
-        s.spacing.slider_rail_height = 5.0;
-        use egui::{FontFamily::*, TextStyle};
-        s.text_styles.insert(TextStyle::Body, FontId::new(13.5, Proportional));
-        s.text_styles.insert(TextStyle::Button, FontId::new(13.5, Proportional));
-        s.text_styles.insert(TextStyle::Small, FontId::new(11.0, Proportional));
-        s.text_styles.insert(TextStyle::Monospace, FontId::new(12.5, Monospace));
-    });
-}
-
-/// Window icon: an "@" on a dark tile.
-pub fn icon() -> egui::IconData {
-    let size = 64usize;
-    let face = Typeface::builtin();
-    let cw = 36usize;
-    let ch = face.cell_h(cw);
-    let mut mask = vec![0u8; cw * ch];
-    face.raster('@', cw, ch, 0.6, &mut mask);
-    let (ox, oy) = ((size - cw) / 2, size.saturating_sub(ch) / 2);
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let inside = x >= ox && x < ox + cw && y >= oy && y < oy + ch;
-            let a = if inside { mask[(y - oy) * cw + (x - ox)] as f32 / 255.0 } else { 0.0 };
-            let mix = |bg: u8, fg: u8| (bg as f32 + (fg as f32 - bg as f32) * a) as u8;
-            let i = (y * size + x) * 4;
-            rgba[i] = mix(PANEL.r(), ACCENT.r());
-            rgba[i + 1] = mix(PANEL.g(), ACCENT.g());
-            rgba[i + 2] = mix(PANEL.b(), ACCENT.b());
-            rgba[i + 3] = 255;
-        }
-    }
-    egui::IconData { rgba, width: size as u32, height: size as u32 }
-}
 
 // ------------------------------------------------------------- settings --
 
@@ -130,6 +46,7 @@ struct GridJob {
 
 enum IoJob {
     Load { path: PathBuf, max_preview_side: u32 },
+    Sample,
     Export { grid: Arc<Grid>, path: PathBuf, format: ImageFormat },
 }
 
@@ -177,6 +94,12 @@ fn spawn_io_worker(jobs: Receiver<IoJob>, out: Sender<Msg>, ctx: egui::Context) 
                         (source, ColorImage::from_rgb(size, preview.as_raw()))
                     }))
                 }
+                IoJob::Sample => {
+                    let picture = sample::picture();
+                    let size = [picture.width() as usize, picture.height() as usize];
+                    let source = Source::from_image(sample::NAME.to_owned(), &picture);
+                    Msg::Loaded(Ok((source, ColorImage::from_rgb(size, picture.as_raw()))))
+                }
                 IoJob::Export { grid, path, format } => {
                     let buf = engine::render_full(&grid);
                     Msg::Exported(engine::save_image(&buf, &path, format).map(|()| path))
@@ -188,6 +111,35 @@ fn spawn_io_worker(jobs: Receiver<IoJob>, out: Sender<Msg>, ctx: egui::Context) 
             ctx.request_repaint();
         }
     });
+}
+
+// --------------------------------------------------------------- layout --
+
+/// How the window is arranged at its current size.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Layout {
+    /// Too narrow for two columns: the controls go under the picture.
+    stacked: bool,
+    /// Short of height: the controls keep only the next step in place, and
+    /// the other export choices become a section.
+    compact: bool,
+    /// Width of the side panel, or height of the controls when stacked.
+    controls: f32,
+}
+
+impl Layout {
+    fn for_window(size: Vec2) -> Self {
+        let stacked = size.x < 640.0;
+        Self {
+            stacked,
+            compact: stacked || size.y < 680.0,
+            controls: match stacked {
+                true => (size.y * 0.5).clamp(226.0, 520.0),
+                false if size.x < 860.0 => 288.0,
+                false => 324.0,
+            },
+        }
+    }
 }
 
 // ------------------------------------------------------------------ app --
@@ -247,6 +199,8 @@ struct Running {
 
 enum Status {
     Idle(String),
+    /// Something the user asked for is finished.
+    Done(String),
     Working(String),
     Error(String),
 }
@@ -296,6 +250,22 @@ pub struct App {
     loading: bool,
     exporting: bool,
     status: Status,
+
+    layout: Layout,
+    /// Until the opening animation is over.
+    intro: Option<Intro>,
+    guide: Option<Guide>,
+    spots: Spots,
+    hero: Option<Hero>,
+}
+
+/// The picture on the start screen: a sphere, and the app's own render of it.
+struct Hero {
+    /// Width in points and pixels per point this was rendered for.
+    key: (u32, u32),
+    original: TextureHandle,
+    ascii: TextureHandle,
+    size: Vec2,
 }
 
 impl App {
@@ -348,7 +318,12 @@ impl App {
             outbox: msg_tx,
             loading: false,
             exporting: false,
-            status: Status::Idle("Open a photo to begin".to_owned()),
+            status: Status::Idle(String::new()),
+            layout: Layout::for_window(cc.egui_ctx.content_rect().size()),
+            intro: Some(Intro::new()),
+            guide: None,
+            spots: Spots::default(),
+            hero: None,
         };
         app.reload_presets();
         app.open_paths(&cc.egui_ctx, &initial);
@@ -376,6 +351,14 @@ impl App {
         self.status = Status::Working(format!("Opening {}…", file_name(&path)));
         self.loading = true;
         let _ = self.io_jobs.send(IoJob::Load { path, max_preview_side });
+    }
+
+    /// Open the built-in sample picture, to try the app without a photo.
+    fn load_sample(&mut self) {
+        self.source_dir = None;
+        self.status = Status::Working("Opening the sample…".to_owned());
+        self.loading = true;
+        let _ = self.io_jobs.send(IoJob::Sample);
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -427,7 +410,7 @@ impl App {
                 self.use_face(face);
                 Status::Error(warning)
             }
-            None => Status::Idle(format!("Applied preset “{}”", preset.name)),
+            None => Status::Done(format!("Applied preset “{}”", preset.name)),
         };
         self.active_preset = Some(preset.name);
         self.confirm_delete = None;
@@ -440,7 +423,7 @@ impl App {
         };
         match preset::save(&dir, name, &self.settings) {
             Ok(preset) => {
-                self.status = Status::Idle(format!("Saved preset “{}”", preset.name));
+                self.status = Status::Done(format!("Saved preset “{}”", preset.name));
                 self.active_preset = Some(preset.name);
                 self.preset_name.clear();
                 self.reload_presets();
@@ -452,7 +435,7 @@ impl App {
     fn delete_preset(&mut self, index: usize) {
         let Some(preset) = self.presets.get(index) else { return };
         self.status = match preset::delete(preset) {
-            Ok(()) => Status::Idle(format!("Deleted preset “{}”", preset.name)),
+            Ok(()) => Status::Done(format!("Deleted preset “{}”", preset.name)),
             Err(e) => Status::Error(e),
         };
         if self.active_preset.as_deref().is_some_and(|active| same_name(active, &preset.name)) {
@@ -560,7 +543,7 @@ impl App {
         let Some(grid) = self.grid.clone() else { return };
         let Some(path) = self.save_path("txt", "Text file") else { return };
         self.status = match std::fs::write(&path, grid.to_text()) {
-            Ok(()) => Status::Idle(format!("Saved {}", file_name(&path))),
+            Ok(()) => Status::Done(format!("Saved {}", file_name(&path))),
             Err(e) => Status::Error(format!("Could not save text: {e}")),
         };
     }
@@ -597,7 +580,7 @@ impl App {
                 Msg::Exported(result) => {
                     self.exporting = false;
                     self.status = match result {
-                        Ok(path) => Status::Idle(format!("Saved {}", file_name(&path))),
+                        Ok(path) => Status::Done(format!("Saved {}", file_name(&path))),
                         Err(e) => Status::Error(e),
                     };
                 }
@@ -610,7 +593,7 @@ impl App {
                 Msg::BatchDone(result) => {
                     self.batch.running = None;
                     self.status = match &result {
-                        Ok(report) if report.failed.is_empty() => Status::Idle(batch_summary(report)),
+                        Ok(report) if report.failed.is_empty() => Status::Done(batch_summary(report)),
                         Ok(report) => Status::Error(batch_summary(report)),
                         Err(e) => Status::Error(e.clone()),
                     };
@@ -676,15 +659,35 @@ impl App {
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        ui.add_space(16.0);
-        ui.label(RichText::new("ASCIIFY").font(FontId::monospace(24.0)).color(ACCENT));
-        ui.label(
-            RichText::new(concat!("photo → fine ASCII render · v", env!("CARGO_PKG_VERSION")))
-                .font(FontId::monospace(11.0))
-                .color(MUTED),
-        );
-        ui.add_space(10.0);
-        if primary_button(ui, "Open photo…").on_hover_text("Ctrl+O, or drop a file on the window").clicked() {
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
+        let title = RichText::new("ASCIIFY").font(FontId::monospace(20.0)).color(WHITE);
+        // Opening a photo is the next step until there is one; then saving is.
+        let first = self.source.is_none();
+        let open_button = |ui: &mut egui::Ui| match first {
+            true => primary_button(ui, "Open photo…"),
+            false => choice_button(ui, vec2(ui.available_width(), 34.0), false, "Open another photo…"),
+        };
+        ui.add_space(if self.layout.compact { 10.0 } else { 14.0 });
+        let open = if self.layout.compact {
+            ui.horizontal(|ui| {
+                ui.set_min_height(38.0);
+                ui.label(title).on_hover_text(version);
+                ui.add_space(8.0);
+                open_button(ui)
+            })
+            .inner
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(title);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(version).size(12.0).color(MUTED));
+                });
+            });
+            ui.add_space(6.0);
+            open_button(ui)
+        };
+        self.spots.set(Spot::Open, open.rect);
+        if open.on_hover_text("Ctrl+O, or drop a photo on the window").clicked() {
             self.open_dialog(&ctx);
         }
         ui.add_space(4.0);
@@ -693,24 +696,83 @@ impl App {
         let export = egui::Panel::bottom(Id::new("export"))
             .resizable(false)
             .show_separator_line(true)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 14 }))
-            .show(ui, |ui| self.export_controls(ui))
-            .inner;
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin { left: 0, right: 0, top: 2, bottom: 14 }))
+            .show(ui, |ui| self.export_controls(ui));
+        let pinned = export.response.rect;
+        self.spots.set(Spot::Export, pinned);
+        let mut export = export.inner;
 
         let mut load_font = false;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            self.preset_controls(ui);
+        let arriving = self.guide.as_ref().and_then(Guide::arriving_at);
+        // The scroll bar sits in the margin, beside the controls.
+        let width = ui.available_width();
+        let mut area = ui.available_rect_before_wrap();
+        area.max.x += 12.0;
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
+            ui.set_max_width(width);
+            let mut spots = self.spots;
+            let mut place = |ui: &mut egui::Ui, spot: Spot, rect: Rect| {
+                if arriving == Some(spot) {
+                    ui.scroll_to_rect(rect.expand(8.0), None);
+                }
+                spots.set(spot, rect.intersect(ui.clip_rect()));
+            };
 
             let face_index = self.face_index();
             let faces = self.faces.list();
             let s = &mut self.settings;
 
-            section(ui, "DETAIL");
+            let style = ui.scope(|ui| {
+                heading(ui, "Style");
+                let p = &mut s.params;
+                style_picker(ui, &mut p.style, p.ink, p.paper, p.backdrop);
+                match s.params.style {
+                    Style::Photo => {
+                        slider(ui, "Glyph contrast", &mut s.params.glyph_contrast, 0.0..=1.0, 0.55);
+                    }
+                    Style::Color => {
+                        ui.horizontal(|ui| {
+                            ui.label("Background");
+                            ui.color_edit_button_srgb(&mut s.params.backdrop);
+                            if ui.small_button("Black").clicked() {
+                                s.params.backdrop = [0, 0, 0];
+                            }
+                            if ui.small_button("White").clicked() {
+                                s.params.backdrop = [255, 255, 255];
+                            }
+                        });
+                    }
+                    Style::Mono => {
+                        ui.horizontal(|ui| {
+                            ui.label("Ink");
+                            ui.color_edit_button_srgb(&mut s.params.ink);
+                            ui.label("Paper");
+                            ui.color_edit_button_srgb(&mut s.params.paper);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for (name, ink, paper) in [
+                                ("Light", [236, 236, 236], [8, 8, 8]),
+                                ("Dark", [16, 16, 16], [245, 243, 238]),
+                                ("Green", [80, 255, 120], [2, 12, 4]),
+                                ("Amber", [255, 184, 60], [14, 8, 0]),
+                            ] {
+                                if ui.small_button(name).clicked() {
+                                    s.params.ink = ink;
+                                    s.params.paper = paper;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            place(ui, Spot::Style, style.response.rect);
+
             let finest = match &self.source {
                 Some(src) => engine::max_cols(src.width, src.height, faces[face_index].aspect),
                 None => engine::MAX_COLS,
             };
-            let readout = match self.geo {
+            let count = match self.geo {
                 Some(g) => format!("{} × {} characters", g.cols, g.rows),
                 None => format!("{} characters wide", s.cols),
             };
@@ -719,163 +781,156 @@ impl App {
             // lower it for the next, larger one.
             let coarsest = engine::MIN_COLS.min(finest);
             let mut cols = s.cols.clamp(coarsest, finest);
-            let fineness = slider_block(ui, "Fineness", &readout, ACCENT, |ui| {
-                ui.add(egui::Slider::new(&mut cols, coarsest..=finest).logarithmic(true).show_value(false))
-            });
-            if fineness.on_hover_text("More characters = finer render, closer to the photo").changed() {
-                s.cols = cols;
-            }
-
-            section(ui, "STYLE");
-            segmented(
-                ui,
-                &mut s.params.style,
-                &[(Style::Photo, "Photo"), (Style::Color, "Colour"), (Style::Mono, "Mono")],
-            );
-            match s.params.style {
-                Style::Photo => {
-                    hint(ui, "Glyphs over a dimmed copy of the photo. Colours match the original exactly.");
-                    slider(ui, "Glyph contrast", &mut s.params.glyph_contrast, 0.0..=1.0, 0.55);
-                }
-                Style::Color => {
-                    hint(ui, "Coloured characters on a solid background.");
-                    ui.horizontal(|ui| {
-                        ui.label("Background");
-                        ui.color_edit_button_srgb(&mut s.params.backdrop);
-                        if ui.small_button("Black").clicked() {
-                            s.params.backdrop = [0, 0, 0];
-                        }
-                        if ui.small_button("White").clicked() {
-                            s.params.backdrop = [255, 255, 255];
-                        }
-                    });
-                }
-                Style::Mono => {
-                    hint(ui, "One ink colour: the classic terminal look.");
-                    ui.horizontal(|ui| {
-                        ui.label("Ink");
-                        ui.color_edit_button_srgb(&mut s.params.ink);
-                        ui.label("Paper");
-                        ui.color_edit_button_srgb(&mut s.params.paper);
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (name, ink, paper) in [
-                            ("Light", [236, 236, 236], [8, 8, 8]),
-                            ("Dark", [16, 16, 16], [245, 243, 238]),
-                            ("Green", [80, 255, 120], [2, 12, 4]),
-                            ("Amber", [255, 184, 60], [14, 8, 0]),
-                        ] {
-                            if ui.small_button(name).clicked() {
-                                s.params.ink = ink;
-                                s.params.paper = paper;
-                            }
-                        }
-                    });
-                }
-            }
-
-            section(ui, "FILTER");
-            let colourful = s.params.style != Style::Mono;
-            if !colourful {
-                hint(ui, "Mono draws with one ink colour, so colour filters apply to Photo and Colour only.");
-            }
-            ui.add_enabled_ui(colourful, |ui| {
-                filter_grid(ui, &mut s.params.filter, s.params.duotone);
-                if s.params.filter == Filter::Duotone {
-                    ui.horizontal(|ui| {
-                        ui.label("Shadows");
-                        ui.color_edit_button_srgb(&mut s.params.duotone[0]);
-                        ui.label("Highlights");
-                        ui.color_edit_button_srgb(&mut s.params.duotone[1]);
-                    });
-                }
-                if s.params.filter != Filter::None {
-                    slider(ui, "Filter strength", &mut s.params.filter_strength, 0.0..=1.0, 1.0);
-                }
-                slider_with(ui, "Hue shift", &mut s.params.hue, -180.0..=180.0, 0.0, |v| format!("{v:+.0}°"));
-                slider(ui, "Warmth", &mut s.params.warmth, -1.0..=1.0, 0.0);
-            });
-            let steps = match s.params.posterize {
-                0 | 1 => "off".to_owned(),
-                n => format!("{n} levels"),
-            };
-            let posterize = slider_block(ui, "Posterize", &steps, MUTED, |ui| {
-                ui.add(egui::Slider::new(&mut s.params.posterize, 1..=8).show_value(false))
-            });
-            if posterize.on_hover_text("Fewer tone steps for a graphic look. Double-click to reset").double_clicked() {
-                s.params.posterize = 1;
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-                if ui.small_button("Reset filter").clicked() {
-                    let d = Params::default();
-                    let p = &mut s.params;
-                    p.filter = d.filter;
-                    p.filter_strength = d.filter_strength;
-                    p.hue = d.hue;
-                    p.warmth = d.warmth;
-                    p.posterize = d.posterize;
-                }
-            });
-
-            section(ui, "CHARACTERS");
-            let width = ui.available_width();
-            egui::ComboBox::from_id_salt("charset")
-                .width(width)
-                .selected_text(CHARSETS[s.charset].1)
-                .show_ui(ui, |ui| {
-                    for (i, (_, label, _)) in CHARSETS.iter().enumerate() {
-                        ui.selectable_value(&mut s.charset, i, *label);
-                    }
+            let fineness = ui.scope(|ui| {
+                ui.add_space(12.0);
+                let title = RichText::new("Fineness").font(bold(13.5)).color(WHITE);
+                let slider = slider_block(ui, title, &count, |ui| {
+                    ui.add(egui::Slider::new(&mut cols, coarsest..=finest).logarithmic(true).show_value(false))
                 });
-            if s.charset == CUSTOM_SET {
-                ui.add(
-                    egui::TextEdit::singleline(&mut s.custom_chars)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Type the characters to use"),
-                );
-            }
-            ui.horizontal(|ui| {
-                let mut picked = face_index;
-                egui::ComboBox::from_id_salt("font")
-                    .width(width - 74.0)
-                    .selected_text(faces[face_index].name.clone())
-                    .show_ui(ui, |ui| {
-                        for (i, face) in faces.iter().enumerate() {
-                            ui.selectable_value(&mut picked, i, face.name.clone());
-                        }
-                    });
-                if picked != face_index {
-                    s.font = faces[picked].name.clone();
-                    s.font_file = faces[picked].path.clone();
+                if slider.on_hover_text("More characters = finer render, closer to the photo").changed() {
+                    s.cols = cols;
                 }
-                load_font = ui.button("Load…").on_hover_text("Use any .ttf or .otf font").clicked();
+                ui.spacing_mut().interact_size.y = 14.0;
+                ui.add_space(-8.0);
+                ui.horizontal(|ui| {
+                    hint(ui, "Fewer, bolder");
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| hint(ui, "More, finer"));
+                });
             });
-            slider(ui, "Stroke weight", &mut s.params.weight, 0.0..=1.0, 0.5);
-            slider(ui, "Variety", &mut s.params.variety, 0.0..=1.0, 0.5);
+            place(ui, Spot::Fineness, fineness.response.rect);
+            ui.add_space(8.0);
 
-            section(ui, "TONE");
-            slider(ui, "Brightness", &mut s.params.brightness, -1.0..=1.0, 0.0);
-            slider(ui, "Contrast", &mut s.params.contrast, -1.0..=1.0, 0.0);
-            slider(ui, "Saturation", &mut s.params.saturation, 0.0..=2.0, 1.0);
-            slider(ui, "Edge detail", &mut s.params.edge, 0.0..=3.0, 0.6);
-            slider(ui, "Ink density", &mut s.params.density, 0.4..=2.5, 1.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.params.invert, "Invert");
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Reset tone").clicked() {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let inner = |ui: &mut egui::Ui| ui.spacing_mut().item_spacing.y = 8.0;
+            let filter = fold(ui, "Colour filter", &filter_summary(&s.params), |ui| {
+                inner(ui);
+                let colourful = s.params.style != Style::Mono;
+                if !colourful {
+                    hint(ui, "Mono draws with one ink colour, so colour filters apply to Photo and Colour only.");
+                }
+                ui.add_enabled_ui(colourful, |ui| {
+                    filter_grid(ui, &mut s.params.filter, s.params.duotone);
+                    if s.params.filter == Filter::Duotone {
+                        ui.horizontal(|ui| {
+                            ui.label("Shadows");
+                            ui.color_edit_button_srgb(&mut s.params.duotone[0]);
+                            ui.label("Highlights");
+                            ui.color_edit_button_srgb(&mut s.params.duotone[1]);
+                        });
+                    }
+                    if s.params.filter != Filter::None {
+                        slider(ui, "Filter strength", &mut s.params.filter_strength, 0.0..=1.0, 1.0);
+                    }
+                    slider_with(ui, "Hue shift", &mut s.params.hue, -180.0..=180.0, 0.0, |v| format!("{v:+.0}°"));
+                    slider(ui, "Warmth", &mut s.params.warmth, -1.0..=1.0, 0.0);
+                });
+                let steps = match s.params.posterize {
+                    0 | 1 => "off".to_owned(),
+                    n => format!("{n} levels"),
+                };
+                let posterize = slider_block(ui, "Posterize", &steps, |ui| {
+                    ui.add(egui::Slider::new(&mut s.params.posterize, 1..=8).show_value(false))
+                });
+                if posterize.on_hover_text("Fewer tone steps for a graphic look. Double-click to reset").double_clicked() {
+                    s.params.posterize = 1;
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                    if ui.small_button("Reset filter").clicked() {
                         let d = Params::default();
                         let p = &mut s.params;
-                        p.brightness = d.brightness;
-                        p.contrast = d.contrast;
-                        p.saturation = d.saturation;
-                        p.edge = d.edge;
-                        p.density = d.density;
-                        p.invert = d.invert;
+                        p.filter = d.filter;
+                        p.filter_strength = d.filter_strength;
+                        p.hue = d.hue;
+                        p.warmth = d.warmth;
+                        p.posterize = d.posterize;
                     }
                 });
             });
-            ui.add_space(12.0);
+
+            let characters = fold(ui, "Characters", charset_name(s.charset), |ui| {
+                inner(ui);
+                let width = ui.available_width();
+                egui::ComboBox::from_id_salt("charset")
+                    .width(width)
+                    .selected_text(CHARSETS[s.charset].1)
+                    .show_ui(ui, |ui| {
+                        for (i, (_, label, _)) in CHARSETS.iter().enumerate() {
+                            ui.selectable_value(&mut s.charset, i, *label);
+                        }
+                    });
+                if s.charset == CUSTOM_SET {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.custom_chars)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Type the characters to use"),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let mut picked = face_index;
+                    egui::ComboBox::from_id_salt("font")
+                        .width(width - 74.0)
+                        .selected_text(faces[face_index].name.clone())
+                        .show_ui(ui, |ui| {
+                            for (i, face) in faces.iter().enumerate() {
+                                ui.selectable_value(&mut picked, i, face.name.clone());
+                            }
+                        });
+                    if picked != face_index {
+                        s.font = faces[picked].name.clone();
+                        s.font_file = faces[picked].path.clone();
+                    }
+                    load_font = ui.button("Load…").on_hover_text("Use any .ttf or .otf font").clicked();
+                });
+                slider(ui, "Stroke weight", &mut s.params.weight, 0.0..=1.0, 0.5);
+                slider(ui, "Variety", &mut s.params.variety, 0.0..=1.0, 0.5);
+            });
+
+            let tone = fold(ui, "Tone", tone_summary(&s.params), |ui| {
+                inner(ui);
+                slider(ui, "Brightness", &mut s.params.brightness, -1.0..=1.0, 0.0);
+                slider(ui, "Contrast", &mut s.params.contrast, -1.0..=1.0, 0.0);
+                slider(ui, "Saturation", &mut s.params.saturation, 0.0..=2.0, 1.0);
+                slider(ui, "Edge detail", &mut s.params.edge, 0.0..=3.0, 0.6);
+                slider(ui, "Ink density", &mut s.params.density, 0.4..=2.5, 1.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.params.invert, "Invert");
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Reset tone").clicked() {
+                            let d = Params::default();
+                            let p = &mut s.params;
+                            p.brightness = d.brightness;
+                            p.contrast = d.contrast;
+                            p.saturation = d.saturation;
+                            p.edge = d.edge;
+                            p.density = d.density;
+                            p.invert = d.invert;
+                        }
+                    });
+                });
+            });
+            place(ui, Spot::Adjust, filter.union(characters).union(tone));
+
+            let summary = self.preset_summary();
+            let presets = fold(ui, "Presets", &summary, |ui| {
+                inner(ui);
+                self.preset_controls(ui);
+            });
+            place(ui, Spot::Presets, presets);
+
+            if self.layout.compact {
+                let more = fold(ui, "More export options", &self.output_size(), |ui| {
+                    inner(ui);
+                    self.export_size(ui);
+                    export = export.or(self.other_exports(ui));
+                });
+                place(ui, Spot::Export, more);
+                // Together with the button pinned right below it.
+                let seen = spots.get(Spot::Export);
+                spots.set(Spot::Export, if seen.is_positive() { seen.union(pinned) } else { pinned });
+            }
+            ui.add_space(8.0);
+            self.spots = spots;
         });
 
         if load_font {
@@ -888,20 +943,20 @@ impl App {
             Some(Export::Clipboard) => {
                 if let Some(grid) = &self.grid {
                     ctx.copy_text(grid.to_text());
-                    self.status = Status::Idle(format!(
-                        "Copied {} × {} characters",
-                        grid.geo.cols, grid.geo.rows
-                    ));
+                    self.status =
+                        Status::Done(format!("Copied {} × {} characters", grid.geo.cols, grid.geo.rows));
                 }
             }
-            Some(Export::Batch) => self.batch.open = true,
+            Some(Export::Batch) => {
+                self.batch.open = true;
+                self.guide = None;
+            }
             None => {}
         }
     }
 
     /// Saved looks: click one to apply it, or save the current look as one.
     fn preset_controls(&mut self, ui: &mut egui::Ui) {
-        section(ui, "PRESETS");
         let mut action = None;
         if self.presets.is_empty() {
             hint(ui, "Save the look you have now, then apply it to any other photo.");
@@ -916,7 +971,7 @@ impl App {
                         if ui.button("Keep").clicked() {
                             action = Some(PresetAction::KeepIt);
                         }
-                        if ui.button(RichText::new("Delete").color(DANGER)).clicked() {
+                        if ui.button(RichText::new("Delete").color(WHITE)).clicked() {
                             action = Some(PresetAction::Delete(i));
                         }
                         ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
@@ -1010,9 +1065,10 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::window(&ctx.global_style()).fill(PANEL).inner_margin(Margin::same(16)))
+            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(Margin::same(18)))
             .show(ctx, |ui| {
-                ui.set_width(430.0);
+                let window = ctx.content_rect().size();
+                ui.set_width((window.x - 76.0).clamp(240.0, 430.0));
                 hint(
                     ui,
                     &match preset {
@@ -1079,10 +1135,14 @@ impl App {
                 match &batch.report {
                     Some(Ok(report)) => {
                         ui.add_space(6.0);
-                        let color = if report.failed.is_empty() { ACCENT } else { DANGER };
-                        ui.label(RichText::new(batch_summary(report)).color(color));
-                        if !report.failed.is_empty() {
-                            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        if report.failed.is_empty() {
+                            ui.horizontal(|ui| {
+                                check_mark(ui);
+                                ui.label(RichText::new(batch_summary(report)).color(WHITE));
+                            });
+                        } else {
+                            error_notice(ui, &batch_summary(report));
+                            egui::ScrollArea::vertical().max_height((window.y - 380.0).clamp(40.0, 120.0)).show(ui, |ui| {
                                 for (path, reason) in &report.failed {
                                     hint(ui, &format!("{}: {reason}", file_name(path)));
                                 }
@@ -1091,7 +1151,7 @@ impl App {
                     }
                     Some(Err(e)) => {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(e).color(DANGER));
+                        error_notice(ui, e);
                     }
                     None => {}
                 }
@@ -1107,36 +1167,74 @@ impl App {
         }
     }
 
-    /// Output size and save buttons. Returns what the user asked for, if anything.
-    fn export_controls(&mut self, ui: &mut egui::Ui) -> Option<Export> {
-        section(ui, "EXPORT");
-        let size = match self.geo {
+    /// What the closed Presets section says: the preset in use, or how many
+    /// there are.
+    fn preset_summary(&self) -> String {
+        let active = self.active_preset.as_deref();
+        let in_use = self
+            .presets
+            .iter()
+            .find(|p| active.is_some_and(|name| same_name(name, &p.name)) && p.look == self.settings);
+        match (in_use, self.presets.len()) {
+            (Some(preset), _) => preset.name.clone(),
+            (None, 0) => "None saved".to_owned(),
+            (None, n) => format!("{n} saved"),
+        }
+    }
+
+    fn output_size(&self) -> String {
+        match self.geo {
             Some(g) => format!("{} × {} px", g.out_w(), g.out_h()),
             None => "—".to_owned(),
-        };
-        value_row(ui, "Output size", &size);
-        segmented(ui, &mut self.settings.export_scale, &[(1, "1×"), (2, "2×"), (3, "3×"), (4, "4×")]);
+        }
+    }
 
+    /// The part that stays in place. Returns what the user asked for, if
+    /// anything.
+    fn export_controls(&mut self, ui: &mut egui::Ui) -> Option<Export> {
+        ui.add_space(8.0);
+        let compact = self.layout.compact;
+        if !compact {
+            self.export_size(ui);
+        }
+        let save = ui
+            .add_enabled_ui(self.can_export(), |ui| primary_button(ui, "Save PNG"))
+            .inner
+            .on_hover_text("Ctrl+S. Never smaller than your photo; glyphs are redrawn at full size, so they stay sharp.");
+        if save.clicked() {
+            Some(Export::Png)
+        } else if !compact {
+            self.other_exports(ui)
+        } else {
+            None
+        }
+    }
+
+    fn can_export(&self) -> bool {
+        self.grid.is_some() && !self.exporting
+    }
+
+    fn export_size(&mut self, ui: &mut egui::Ui) {
+        value_row(ui, "Output size", &self.output_size());
+        segmented(ui, &mut self.settings.export_scale, &[(1, "1×"), (2, "2×"), (3, "3×"), (4, "4×")]);
+    }
+
+    /// Everything but PNG.
+    fn other_exports(&mut self, ui: &mut egui::Ui) -> Option<Export> {
         let mut action = None;
-        ui.add_enabled_ui(self.grid.is_some() && !self.exporting, |ui| {
-            let save = primary_button(ui, "Save PNG").on_hover_text(
-                "Ctrl+S. Never smaller than your photo; glyphs are redrawn at full size, so they stay sharp.",
-            );
-            if save.clicked() {
-                action = Some(Export::Png);
-            }
+        ui.add_enabled_ui(self.can_export(), |ui| {
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 16.0) / 3.0;
-                let others = [("JPG", Export::Jpeg), ("Text file", Export::TextFile), ("Copy text", Export::Clipboard)];
+                let others =
+                    [("Save JPG", Export::Jpeg), ("Save text", Export::TextFile), ("Copy text", Export::Clipboard)];
                 for (label, export) in others {
-                    if ui.add_sized([w, 28.0], egui::Button::new(label)).clicked() {
+                    if choice_button(ui, vec2(w, 30.0), false, label).clicked() {
                         action = Some(export);
                     }
                 }
             });
         });
-        let many = ui
-            .add_sized([ui.available_width(), 28.0], egui::Button::new("Batch export…"))
+        let many = choice_button(ui, vec2(ui.available_width(), 30.0), false, "Batch export…")
             .on_hover_text("Render many photos with this look. You can also drop several photos on the window.");
         if many.clicked() {
             action = Some(Export::Batch);
@@ -1145,76 +1243,120 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.set_height(30.0);
-            match &self.source {
-                Some(src) => {
-                    ui.label(RichText::new(&src.name).strong());
-                    ui.label(
-                        RichText::new(format!("{} × {} px", src.width, src.height))
-                            .font(FontId::monospace(11.5))
-                            .color(MUTED),
-                    );
-                }
-                None => {
-                    ui.label(RichText::new("No photo loaded").color(MUTED));
-                }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let guide = choice_button(ui, vec2(66.0, 30.0), self.guide.is_some(), "Guide")
+                .on_hover_text("A short tour of the app (F1)");
+            if guide.clicked() {
+                self.guide = Some(self.start_guide());
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(self.grid.is_some(), |ui| {
-                    let ppp = ui.ctx().pixels_per_point();
-                    ui.toggle_value(&mut self.compare, "Compare")
-                        .on_hover_text("Drag the divider to compare with the original");
-                    if ui.button("1:1").on_hover_text("One output pixel per screen pixel").clicked() {
-                        self.view.zoom = 1.0 / (self.fit_scale * ppp).max(1e-6);
-                    }
-                    if ui.button("Fit").on_hover_text("Double-click the image").clicked() {
-                        self.view = View::fit();
-                    }
-                    if self.grid.is_some() {
-                        let percent = self.fit_scale * self.view.zoom * ppp * 100.0;
-                        ui.label(
-                            RichText::new(format!("{percent:.0}%"))
-                                .font(FontId::monospace(11.5))
-                                .color(MUTED),
-                        );
-                    }
+            ui.add_space(4.0);
+            let view = ui.add_enabled_ui(self.grid.is_some(), |ui| {
+                let ppp = ui.ctx().pixels_per_point();
+                let compare = choice_button(ui, vec2(82.0, 30.0), self.compare, "Compare")
+                    .on_hover_text("Drag the divider to compare with the original");
+                if compare.clicked() {
+                    self.compare = !self.compare;
+                }
+                if choice_button(ui, vec2(40.0, 30.0), false, "1:1")
+                    .on_hover_text("One output pixel per screen pixel")
+                    .clicked()
+                {
+                    self.view.zoom = 1.0 / (self.fit_scale * ppp).max(1e-6);
+                }
+                if choice_button(ui, vec2(40.0, 30.0), false, "Fit").on_hover_text("Double-click the image").clicked() {
+                    self.view = View::fit();
+                }
+                if self.grid.is_some() {
+                    let percent = self.fit_scale * self.view.zoom * ppp * 100.0;
+                    ui.label(readout(format!("{percent:.0}%")));
+                }
+                compare.rect
+            });
+            self.spots.set(Spot::View, Rect::from_x_y_ranges(view.response.rect.x_range(), view.inner.y_range()));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                let Some(src) = &self.source else { return };
+                // The size comes first in the layout so that a long name is
+                // what gets cut off.
+                let size = readout(format!("{} × {} px", src.width, src.height));
+                let name = RichText::new(&src.name).font(bold(13.5)).color(WHITE);
+                let wide = ui.available_width();
+                if wide < 50.0 {
+                    return;
+                }
+                let with_size = wide > 210.0;
+                let room = if with_size { wide - 120.0 } else { wide };
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(name).truncate()).on_hover_text(&src.name);
                 });
+                if with_size {
+                    ui.add(egui::Label::new(size).truncate());
+                }
             });
         });
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.set_height(24.0);
-            let pending = self.loading || self.exporting || self.sent_generation > self.shown_generation;
-            if pending && self.source.is_some() || self.loading || self.batch.running.is_some() {
-                ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if let Some(run) = &self.batch.running {
+                ui.label(RichText::new(format!("Batch: {} of {}", run.done + 1, run.total)).size(12.5).color(WHITE));
+            } else if ui.available_width() < 560.0 {
+                // The message on the left needs the room.
+            } else if self.grid.is_some() {
+                hint(ui, "Scroll to zoom, drag to move, double-click to fit");
+            } else {
+                hint(ui, "F1 opens the guide");
             }
-            let (text, color) = match &self.status {
-                Status::Idle(t) => (t.as_str(), MUTED),
-                Status::Working(t) => (t.as_str(), TEXT),
-                Status::Error(t) => (t.as_str(), DANGER),
-            };
-            ui.label(RichText::new(text).color(color));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let (note, color) = match &self.batch.running {
-                    Some(run) => (format!("batch: {} of {}", run.done + 1, run.total), ACCENT),
-                    None => ("scroll: zoom · drag: pan · double-click: fit".to_owned(), MUTED),
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                let pending = self.loading || self.exporting || self.sent_generation > self.shown_generation;
+                if pending && self.source.is_some() || self.loading || self.batch.running.is_some() {
+                    ui.add(egui::Spinner::new().size(12.0).color(WHITE));
+                }
+                let (text, color) = match &self.status {
+                    Status::Error(text) => return error_notice(ui, text),
+                    Status::Done(text) => {
+                        check_mark(ui);
+                        (text, WHITE)
+                    }
+                    Status::Working(text) => (text, TEXT),
+                    Status::Idle(text) => (text, MUTED),
                 };
-                ui.label(RichText::new(note).font(FontId::monospace(11.0)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
             });
         });
+    }
+
+    // ------------------------------------------------------------- guide --
+
+    fn start_guide(&mut self) -> Guide {
+        // Only one thing on top at a time. A running batch carries on.
+        self.batch.open = false;
+        Guide::new()
+    }
+
+    fn show_guide(&mut self, ctx: &egui::Context) {
+        let offer_sample = self.source.is_none() && !self.loading;
+        let Some(guide) = &mut self.guide else { return };
+        match guide.show(ctx, &self.spots, offer_sample) {
+            Outcome::Stay => {}
+            Outcome::Close => self.guide = None,
+            Outcome::TrySample => self.load_sample(),
+        }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
+        painter.rect_filled(rect, 0.0, CANVAS);
+
+        if !rect.is_positive() {
+            return; // Nothing to draw on, as while minimized.
+        }
 
         let Some(grid) = self.grid.clone() else {
-            self.empty_state(&ctx, &painter, rect, &response);
+            self.empty_state(ui, &painter, rect, &response);
             return;
         };
 
@@ -1315,22 +1457,15 @@ impl App {
             let x = rect.left() + rect.width() * self.split;
             let left = Rect::from_min_max(rect.min, pos2(x, rect.bottom()));
             painter.with_clip_rect(left).image(original.id(), image_rect, uv, Color32::WHITE);
-            painter.vline(x, rect.y_range(), Stroke::new(2.0, ACCENT));
+            compare_divider(&painter, x, rect, 13.0);
             let knob = pos2(x, rect.center().y);
-            painter.circle_filled(knob, 13.0, ACCENT);
-            for dir in [-1.0, 1.0] {
-                let tip = knob + vec2(dir * 8.0, 0.0);
-                let base = knob + vec2(dir * 3.0, 0.0);
-                let arrow = vec![tip, base + vec2(0.0, -4.5), base + vec2(0.0, 4.5)];
-                painter.add(egui::Shape::convex_polygon(arrow, ON_ACCENT, Stroke::NONE));
-            }
-            let font = FontId::monospace(10.5);
+            let font = bold(12.0);
             let y = rect.top() + 14.0;
-            for (anchor, dx, label) in [(Align2::RIGHT_CENTER, -12.0, "ORIGINAL"), (Align2::LEFT_CENTER, 12.0, "ASCII")] {
+            for (anchor, dx, label) in [(Align2::RIGHT_CENTER, -12.0, "Original"), (Align2::LEFT_CENTER, 12.0, "ASCII")] {
                 let pos = pos2(x + dx, y);
                 let text_rect = painter.text(pos, anchor, label, font.clone(), Color32::TRANSPARENT);
                 painter.rect_filled(text_rect.expand2(vec2(6.0, 3.0)), 4.0, Color32::from_black_alpha(190));
-                painter.text(pos, anchor, label, font.clone(), ACCENT);
+                painter.text(pos, anchor, label, font.clone(), WHITE);
             }
             let handle = Rect::from_center_size(knob, vec2(28.0, rect.height()));
             let drag = ui
@@ -1346,40 +1481,119 @@ impl App {
         }
     }
 
-    fn empty_state(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, response: &egui::Response) {
+    fn empty_state(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, response: &egui::Response) {
+        let ctx = ui.ctx().clone();
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if self.source.is_some() || self.loading {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "rendering…",
-                FontId::monospace(14.0),
-                MUTED,
-            );
+            painter.text(rect.center(), Align2::CENTER_CENTER, "Rendering…", FontId::proportional(14.0), MUTED);
             return;
         }
+
+        let zone = rect.shrink(if self.layout.compact { 12.0 } else { 20.0 });
         let hot = hovering_file || response.hovered();
-        let zone = Rect::from_center_size(rect.center(), vec2(460.0, 260.0).min(rect.size() - Vec2::splat(40.0)));
-        let stroke = Stroke::new(1.5, if hot { ACCENT } else { LINE });
+        let stroke = Stroke::new(1.0, if hot { WHITE } else { Color32::from_gray(70) });
         let corners = [zone.left_top(), zone.right_top(), zone.right_bottom(), zone.left_bottom(), zone.left_top()];
-        painter.extend(egui::Shape::dashed_line(&corners, stroke, 8.0, 6.0));
-        let c = zone.center();
-        painter.text(c - vec2(0.0, 58.0), Align2::CENTER_CENTER, "@%#*+=-:. ", FontId::monospace(30.0), if hot { ACCENT } else { MUTED });
-        painter.text(c, Align2::CENTER_CENTER, "Drop a photo here", FontId::proportional(22.0), TEXT);
-        painter.text(c + vec2(0.0, 30.0), Align2::CENTER_CENTER, "or click to browse", FontId::proportional(14.0), MUTED);
-        painter.text(
-            c + vec2(0.0, 72.0),
-            Align2::CENTER_CENTER,
-            "JPG · PNG · WEBP · BMP · GIF · TIFF",
-            FontId::monospace(11.0),
-            MUTED,
-        );
+        painter.extend(egui::Shape::dashed_line(&corners, stroke, 6.0, 6.0));
+
+        // The sphere shows what the app does: photo on the left of the
+        // divider, characters on the right. The divider follows the pointer.
+        // It makes way for the words and buttons when there is little room.
+        let text_height = 136.0;
+        let room = (zone.height() - text_height - 24.0).min(zone.width() - 40.0);
+        let wanted = (room.min(zone.height() * 0.5) / 20.0).floor() * 20.0;
+        let mut below = zone.center().y;
+        if wanted >= 80.0 {
+            let hero = self.hero(&ctx, wanted.min(360.0));
+            let (original, ascii, size) = (hero.original.id(), hero.ascii.id(), hero.size);
+            let top = zone.center().y - (size.y + text_height) / 2.0;
+            let picture = Rect::from_min_size(pos2(zone.center().x - size.x / 2.0, top), size);
+            let split = match response.hover_pos() {
+                Some(p) => ((p.x - picture.left()) / picture.width()).clamp(0.0, 1.0),
+                None => 0.5,
+            };
+            let split = ctx.animate_value_with_time(Id::new("hero-split"), split, 0.12);
+            let x = picture.left() + picture.width() * split;
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            let left = Rect::from_min_max(picture.min, pos2(x, picture.bottom()));
+            let right = Rect::from_min_max(pos2(x, picture.top()), picture.max);
+            painter.with_clip_rect(left.intersect(rect)).image(original, picture, uv, Color32::WHITE);
+            painter.with_clip_rect(right.intersect(rect)).image(ascii, picture, uv, Color32::WHITE);
+            compare_divider(painter, x, picture, 10.0);
+            below = picture.bottom();
+        }
+
+        let line = |y: f32| pos2(zone.center().x, below + y);
+        let about = match zone.width() {
+            w if w > 440.0 => "or click to choose one. JPG, PNG, WEBP, BMP, GIF and TIFF all work.",
+            _ => "or click to choose one",
+        };
+        // Heights of the title, the line under it and the buttons: under the
+        // sphere, centred without it, or squeezed into a strip.
+        let (title, subtitle, buttons) = match zone.height() {
+            _ if wanted >= 80.0 => (38.0, Some(66.0), 114.0),
+            h if h >= 136.0 => (-43.0, Some(-15.0), 33.0),
+            _ => (-22.0, None, 19.0),
+        };
+        painter.text(line(title), Align2::CENTER_CENTER, "Drop a photo here", bold(24.0), WHITE);
+        if let Some(subtitle) = subtitle {
+            painter.text(line(subtitle), Align2::CENTER_CENTER, about, FontId::proportional(13.5), MUTED);
+        }
         if response.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        if response.clicked() {
-            self.open_dialog(ctx);
+        let browse = response.clicked();
+
+        let gap = 10.0;
+        let width = ((zone.width() - 16.0 - gap) / 2.0).min(136.0);
+        let row = Rect::from_center_size(line(buttons), vec2(width * 2.0 + gap, 34.0));
+        let mut pressed = [false; 2];
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (pressed, label) in pressed.iter_mut().zip(["Try a sample", "Show me around"]) {
+                    *pressed = choice_button(ui, vec2(width, 34.0), false, label).clicked();
+                }
+            });
+        });
+        match pressed {
+            [true, _] => self.load_sample(),
+            [_, true] => self.guide = Some(self.start_guide()),
+            _ if browse => self.open_dialog(&ctx),
+            _ => {}
         }
+    }
+
+    /// The start screen's sphere, rendered by the engine so that it is exactly
+    /// what the app produces, at the sharpness of this screen.
+    fn hero(&mut self, ctx: &egui::Context, width: f32) -> &Hero {
+        let ppp = ctx.pixels_per_point();
+        let key = (width as u32, (ppp * 100.0) as u32);
+        if self.hero.as_ref().is_none_or(|hero| hero.key != key) {
+            let face = Typeface::builtin();
+            let cw = (6.5f32.min(width / 32.0) * ppp).round().max(3.0);
+            let cols = (width * ppp / cw).round() as u32;
+            let side = (width * ppp) as u32;
+            let source = Source::from_image(String::new(), &sample::orb(side, 0));
+            let geo = engine::geometry(side, side, cols, face.aspect, 1);
+            let chars = face.resolve_chars(&(' '..='~').collect::<String>());
+            let paper = [CANVAS.r(); 3];
+            let params = Params { style: Style::Mono, ink: [255; 3], paper, ..Params::default() };
+            let set = GlyphSet::new(&face, &chars, params.weight);
+            let grid = engine::build_grid(&source, &face, &set, geo, &params);
+            let atlas = Atlas::new(&grid.face, &grid.chars, cw as usize, grid.weight);
+            let ascii = engine::render(&grid, &atlas, 0, 0, geo.cols as usize, geo.rows as usize);
+            let size = vec2(ascii.w as f32, ascii.h as f32) / ppp;
+            let original = sample::orb(side, CANVAS.r());
+            let original = ColorImage::from_rgb([side as usize; 2], original.as_raw());
+            let ascii = ColorImage::from_rgb([ascii.w, ascii.h], &ascii.data);
+            self.hero = Some(Hero {
+                key,
+                original: ctx.load_texture("hero-original", original, TextureOptions::LINEAR),
+                ascii: ctx.load_texture("hero-ascii", ascii, TextureOptions::LINEAR),
+                size,
+            });
+        }
+        self.hero.as_ref().expect("the hero was just made")
     }
 }
 
@@ -1397,43 +1611,106 @@ impl eframe::App for App {
         if open {
             self.open_dialog(&ctx);
         }
+        if ctx.input(|i| i.key_pressed(Key::F1)) {
+            self.guide = match self.guide {
+                Some(_) => None,
+                None => Some(self.start_guide()),
+            };
+        }
         if save && !self.exporting {
             self.export_image(ImageFormat::Png);
         }
 
-        egui::Panel::left(Id::new("controls"))
-            .exact_size(318.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin { left: 18, right: 14, top: 0, bottom: 0 }))
-            .show(ui, |ui| self.controls(ui));
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
+
+        self.layout = Layout::for_window(ctx.content_rect().size());
+        let controls = egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18, 0));
+        if !self.layout.stacked {
+            egui::Panel::left(Id::new("controls"))
+                .exact_size(self.layout.controls)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(controls)
+                .show(ui, |ui| self.controls(ui));
+        }
         egui::Panel::top(Id::new("toolbar"))
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 8)))
+            .exact_size(50.0)
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 0)))
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom(Id::new("status"))
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 5)))
+            .exact_size(34.0)
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(16, 0)))
             .show(ui, |ui| self.status_bar(ui));
+        if self.layout.stacked {
+            egui::Panel::bottom(Id::new("controls-below"))
+                .exact_size(self.layout.controls)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(controls)
+                .show(ui, |ui| self.controls(ui));
+        }
 
         // Settings may have changed above: request the matching render now so
         // the canvas never waits an extra frame.
         self.sync();
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(CANVAS))
             .show(ui, |ui| self.canvas(ui));
 
         self.batch_window(&ctx);
+        self.show_guide(&ctx);
+        if self.intro.as_mut().is_some_and(|intro| intro.show(&ctx)) {
+            self.intro = None;
+        }
     }
 }
 
-// -------------------------------------------------------------- widgets --
+// -------------------------------------------------------------- helpers --
 
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// What the closed "Colour filter" section says.
+fn filter_summary(p: &Params) -> String {
+    let d = Params::default();
+    let posterized = p.posterize > 1;
+    if p.style == Style::Mono {
+        return if posterized { "Posterized" } else { "Not used in Mono" }.to_owned();
+    }
+    let adjusted = p.hue != d.hue || p.warmth != d.warmth || posterized;
+    match (p.filter, adjusted) {
+        (Filter::None, false) => "None".to_owned(),
+        (Filter::None, true) => "Adjusted".to_owned(),
+        (filter, false) => filter.label().to_owned(),
+        (filter, true) => format!("{}, adjusted", filter.label()),
+    }
+}
+
+/// What the closed "Characters" section says: the set's name on its own.
+fn charset_name(charset: usize) -> &'static str {
+    let label = CHARSETS[charset].1;
+    label.split(" ·").next().unwrap_or(label).trim_end_matches('…')
+}
+
+/// What the closed "Tone" section says.
+fn tone_summary(p: &Params) -> &'static str {
+    let d = Params::default();
+    let same = p.brightness == d.brightness
+        && p.contrast == d.contrast
+        && p.saturation == d.saturation
+        && p.edge == d.edge
+        && p.density == d.density
+        && p.invert == d.invert;
+    if same { "Default" } else { "Adjusted" }
 }
 
 /// One line saying what a batch did.
@@ -1449,208 +1726,6 @@ fn batch_summary(report: &Report) -> String {
     text
 }
 
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(14.0);
-    ui.label(RichText::new(title).font(FontId::monospace(10.5)).color(MUTED));
-    ui.add_space(1.0);
-}
-
-fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.5).color(MUTED));
-}
-
-fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).font(FontId::monospace(11.5)).color(ACCENT));
-        });
-    });
-}
-
-/// Labelled slider with its value on the right. Double-click resets it.
-fn slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32) {
-    slider_with(ui, label, value, range, default, |v| format!("{v:.2}"));
-}
-
-/// Like [`slider`], with a custom readout.
-fn slider_with(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    default: f32,
-    readout: impl Fn(f32) -> String,
-) {
-    let readout = readout(*value);
-    let response = slider_block(ui, label, &readout, MUTED, |ui| {
-        ui.add(egui::Slider::new(value, range).show_value(false))
-    });
-    if response.on_hover_text("Double-click to reset").double_clicked() {
-        *value = default;
-    }
-}
-
-/// A label + readout line with a full-width slider tucked right under it.
-fn slider_block(
-    ui: &mut egui::Ui,
-    label: &str,
-    readout: &str,
-    readout_color: Color32,
-    add_slider: impl FnOnce(&mut egui::Ui) -> egui::Response,
-) -> egui::Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.spacing_mut().interact_size.y = 20.0;
-        ui.horizontal(|ui| {
-            ui.label(label);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(readout).font(FontId::monospace(11.5)).color(readout_color));
-            });
-        });
-        ui.spacing_mut().slider_width = ui.available_width();
-        let response = add_slider(ui);
-        ui.add_space(3.0);
-        response
-    })
-    .inner
-}
-
-fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
-    ui.horizontal(|ui| {
-        let gap = 4.0;
-        ui.spacing_mut().item_spacing.x = gap;
-        let w = (ui.available_width() - gap * (options.len() - 1) as f32) / options.len() as f32;
-        for &(option, label) in options {
-            let selected = *value == option;
-            let text = RichText::new(label).color(if selected { ACCENT } else { TEXT });
-            if ui.add_sized([w, 30.0], egui::Button::selectable(selected, text)).clicked() {
-                *value = option;
-            }
-        }
-    });
-}
-
-/// Two-column grid of filter chips, each with a swatch of its colours.
-fn filter_grid(ui: &mut egui::Ui, current: &mut Filter, duotone: [[u8; 3]; 2]) {
-    let gap = 6.0;
-    let width = (ui.available_width() - gap) / 2.0;
-    for pair in Filter::all().chunks(2) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for &filter in pair {
-                let selected = filter == *current;
-                if filter_chip(ui, width, selected, filter.label(), &filter.swatch(duotone)).clicked() {
-                    *current = filter;
-                }
-            }
-        });
-    }
-}
-
-fn filter_chip(ui: &mut egui::Ui, width: f32, selected: bool, label: &str, swatch: &[[u8; 3]]) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
-    let painter = ui.painter();
-    let fill = match (selected, response.hovered()) {
-        (true, _) => ACCENT_DIM,
-        (false, true) => SURFACE_HOVER,
-        (false, false) => SURFACE,
-    };
-    painter.rect_filled(rect, 6.0, fill);
-    if selected {
-        painter.rect_stroke(rect, 6.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
-    }
-
-    // Swatch: the filter's colours from dark to light, drawn as thin strips.
-    let bar = Rect::from_min_size(rect.min + vec2(7.0, 8.0), vec2(26.0, rect.height() - 16.0));
-    let strips = 13;
-    for i in 0..strips {
-        let pos = i as f32 / (strips - 1) as f32 * (swatch.len() - 1) as f32;
-        let a = (pos as usize).min(swatch.len().saturating_sub(2));
-        let b = (a + 1).min(swatch.len() - 1);
-        let f = pos - a as f32;
-        let mix = |k: usize| (swatch[a][k] as f32 + (swatch[b][k] as f32 - swatch[a][k] as f32) * f) as u8;
-        let x0 = bar.left() + bar.width() * i as f32 / strips as f32;
-        let x1 = bar.left() + bar.width() * (i + 1) as f32 / strips as f32 + 0.5;
-        let strip = Rect::from_min_max(pos2(x0, bar.top()), pos2(x1.min(bar.right()), bar.bottom()));
-        painter.rect_filled(strip, 0.0, Color32::from_rgb(mix(0), mix(1), mix(2)));
-    }
-
-    let color = if selected { ACCENT } else { TEXT };
-    painter.text(
-        pos2(bar.right() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.0),
-        color,
-    );
-    response
-}
-
-/// A saved preset: click to apply it, or the cross on the right to delete it.
-/// Returns (apply clicked, delete clicked).
-fn preset_row(ui: &mut egui::Ui, name: &str, current: bool, changed: bool) -> (bool, bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-    let cross_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
-    let cross = ui.interact(cross_rect, response.id.with("delete"), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let fill = match (current, response.hovered() || cross.hovered()) {
-            (true, _) => ACCENT_DIM,
-            (false, true) => SURFACE_HOVER,
-            (false, false) => SURFACE,
-        };
-        painter.rect_filled(rect, 6.0, fill);
-        if current {
-            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
-        }
-        // Long names are cut off before the cross.
-        let room = Rect::from_min_max(rect.min, pos2(cross_rect.left() - 4.0, rect.bottom()));
-        let text = painter.with_clip_rect(room.intersect(ui.clip_rect()));
-        let y = rect.center().y;
-        let color = if current { ACCENT } else { TEXT };
-        let drawn = text.text(pos2(rect.left() + 10.0, y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), color);
-        if changed {
-            text.text(pos2(drawn.right() + 7.0, y), Align2::LEFT_CENTER, "edited", FontId::proportional(11.0), MUTED);
-        }
-        let (c, r) = (cross_rect.center(), 4.0);
-        let stroke = Stroke::new(1.5, if cross.hovered() { DANGER } else { MUTED });
-        painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
-        painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
-    }
-    let delete = cross.on_hover_text("Delete this preset").clicked();
-    (response.clicked() && !delete, delete)
-}
-
-/// A line in the batch window: what it is, the current choice, and a button
-/// to change it. Hovering the choice shows `full`. Returns whether the button
-/// was clicked.
-fn pick_row(ui: &mut egui::Ui, label: &str, value: &str, full: &str) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        row_label(ui, label);
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            clicked = ui.button("Choose…").clicked();
-            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                let text = RichText::new(value).font(FontId::monospace(11.5)).color(ACCENT);
-                ui.add(egui::Label::new(text).truncate()).on_hover_text(full);
-            });
-        });
-    });
-    clicked
-}
-
-/// The left column of the batch window's rows.
-fn row_label(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(vec2(62.0, 20.0), egui::Layout::left_to_right(Align::Center), |ui| {
-        ui.set_width(62.0);
-        ui.label(text);
-    });
-}
-
 /// A folder path that fits on one line: when it is long, only its last two
 /// parts, which are the ones that tell folders apart.
 fn short_path(path: &Path) -> String {
@@ -1664,21 +1739,6 @@ fn short_path(path: &Path) -> String {
     format!("…{}{}", std::path::MAIN_SEPARATOR, tail.display())
 }
 
-fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let text = RichText::new(label).strong().color(if enabled { ON_ACCENT } else { MUTED });
-    let button = egui::Button::new(text).fill(if enabled { ACCENT } else { SURFACE });
-    ui.add_sized([ui.available_width(), 36.0], button)
-}
-
-fn drop_overlay(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(190));
-    painter.rect_stroke(rect.shrink(12.0), 10.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "Drop to open",
-        FontId::proportional(24.0),
-        ACCENT,
-    );
-}
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

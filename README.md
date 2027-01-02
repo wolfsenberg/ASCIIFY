@@ -54,13 +54,19 @@ Passing several photos, or a folder, opens the batch export with them.
 | --- | --- |
 | Open a photo | `Ctrl+O`, drag and drop, or click the empty canvas |
 | Save PNG | `Ctrl+S` |
+| Full screen on or off | `F11` |
+| Open the guide | `F1`, or the **Guide** button |
 | Zoom | Scroll wheel |
 | Pan | Drag |
 | Fit to window | Double-click |
 
+New to the app? The **Guide** button walks through the window in seven short
+steps, and **Try a sample** on the start screen gives you a picture to practise
+on.
+
 ## Presets and batch export
 
-Once a photo looks the way you want, type a name under **Presets** and press
+Once a photo looks the way you want, open **Presets**, type a name and press
 **Save**. The preset stores the fineness, style, filter, characters, font and
 tone settings, and nothing about the photo itself. Open another photo and click
 the preset to give it the same look. If you change something afterwards,
@@ -115,6 +121,11 @@ asciify --batch "Neon portrait" renders shoot/
 ```sh
 cargo test --release
 ```
+
+## Fonts
+
+The interface uses [Geist](https://github.com/vercel/geist-font), under the SIL
+Open Font License ([assets/fonts/Geist-OFL.txt](assets/fonts/Geist-OFL.txt)).
 
 ## Versions
 
