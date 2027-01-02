@@ -418,6 +418,12 @@ pub struct Source {
 }
 
 impl Source {
+    /// A source from a picture already in memory. Used for the built-in ones,
+    /// which are small enough to be their own working copy.
+    pub fn from_image(name: String, picture: &RgbImage) -> Self {
+        Self::new(name, picture.width(), picture.height(), picture)
+    }
+
     fn new(name: String, width: u32, height: u32, work: &RgbImage) -> Self {
         let table = decode_lut();
         let data: Vec<u16> = work

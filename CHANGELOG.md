@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+- A guide that walks through the window one part at a time. Open it with the
+  **Guide** button or `F1`; the part being explained can be used meanwhile.
+- A built-in sample picture, to try the app without a photo of your own.
+- A short opening in which the name assembles itself out of characters. Any
+  click or key skips it.
+- `F11` switches to full screen and back.
+
+### Changed
+- New black and white interface. Colour is left to the photo and the swatches.
+- The side panel follows the order of work: open, style, fineness, optional
+  details, save. Colour filter, Characters, Tone and Presets are sections that
+  open on click and say what is set while closed.
+- The solid white button is always the next step: opening a photo first, then
+  saving it.
+- Styles are picked from small previews, and the start screen shows a photo
+  turning into characters.
+- The app starts maximized, and adapts to any window down to 480 × 420: the
+  controls get narrower, move under the picture, or fold the less used export
+  choices away.
+- Finished actions and errors are marked clearly in the status bar.
+
 ## 1.2.0
 
 ### Added
